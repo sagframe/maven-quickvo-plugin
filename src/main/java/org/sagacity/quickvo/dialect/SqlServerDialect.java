@@ -115,20 +115,26 @@ public class SqlServerDialect extends JdbcDialect {
 	/**
 	 * 列信息走标准JDBC getColumns+sys.columns扩展信息合并(历史版本用sp_columns,
 	 * 但sp_columns和旧驱动getColumns均不支持sqlserver2025的VECTOR类型会丢列,
-	 * 故再用sys.columns的类型信息补齐JDBC结果中缺失的列)
+	 * 故再用sys.columns的类型信息补齐JDBC结果中缺失的列)。
+	 * extras只查询一次:直接复用openColumns+mergeColumnMeta,避免super.getColumns内部
+	 * 已查一次safeColumnExtras后此处再查一次造成每表重复扫描sys.columns
 	 */
 	@Override
 	public List<TableColumnMeta> getColumns(DbSession db, String tableName, boolean toUpperCase)
 			throws SQLException {
-		List<TableColumnMeta> result = super.getColumns(db, tableName, toUpperCase);
 		Map<String, TableColumnMeta> extras = safeColumnExtras(db, tableName);
+		List<TableColumnMeta> result;
+		try (ResultSet rs = openColumns(db, tableName, toUpperCase)) {
+			result = mergeColumnMeta(db, rs, extras, tableName);
+		}
+		fillGeneratedExpressions(db, tableName, result);
 		if (extras != null) {
 			java.util.Set<String> present = new java.util.HashSet<>();
 			for (TableColumnMeta col : result) {
-				present.add(col.getColName().toLowerCase());
+				present.add(col.getColName().toLowerCase(java.util.Locale.ROOT));
 			}
 			for (TableColumnMeta extra : extras.values()) {
-				if (!present.contains(extra.getColName().toLowerCase())) {
+				if (!present.contains(extra.getColName().toLowerCase(java.util.Locale.ROOT))) {
 					result.add(extra);
 				}
 			}
@@ -137,18 +143,74 @@ public class SqlServerDialect extends JdbcDialect {
 	}
 
 	/**
+	 * sqlserver计算列表达式回填:表达式在sys.computed_columns.definition(计算列无default_constraint,
+	 * extras主查询的DEFAULT_VALUE来自default_constraints对计算列恒空);merge后直接赋值不经默认值剥壳
+	 * (表达式首尾的括号是本体,剥壳会破坏如(X+Y)*(Z)的表达式)
+	 */
+	@Override
+	protected void fillGeneratedExpressions(DbSession db, String tableName, List<TableColumnMeta> columns)
+			throws SQLException {
+		List<TableColumnMeta> pending = new ArrayList<>();
+		for (TableColumnMeta col : columns) {
+			if (col.getGeneratedType() > 0 && StringUtil.isBlank(col.getColDefault())) {
+				pending.add(col);
+			}
+		}
+		if (pending.isEmpty()) {
+			return;
+		}
+		String schema = db.getSchema();
+		String sql = "SELECT cc.name, cc.definition FROM sys.computed_columns cc"
+				+ " JOIN sys.objects t0 ON t0.object_id = cc.object_id AND t0.type = 'U'"
+				+ " WHERE t0.name = ?";
+		if (StringUtil.isNotBlank(schema)) {
+			sql = sql.concat(" AND t0.schema_id = (SELECT schema_id FROM sys.schemas WHERE name = ?)");
+		}
+		try (PreparedStatement pst = db.getConnection().prepareStatement(sql)) {
+			pst.setString(1, tableName);
+			if (StringUtil.isNotBlank(schema)) {
+				pst.setString(2, schema);
+			}
+			try (ResultSet rs = pst.executeQuery()) {
+				while (rs.next()) {
+					String expr = rs.getString(2);
+					if (StringUtil.isNotBlank(expr)) {
+						for (TableColumnMeta col : pending) {
+							if (col.getColName() != null && col.getColName().equalsIgnoreCase(rs.getString(1))) {
+								col.setColDefault(expr.trim());
+							}
+						}
+					}
+				}
+			}
+		} catch (Exception e) {
+			logger.warning(Msg.get("提取表:", "Extract table: ") + tableName
+					+ Msg.get(" 计算列表达式失败:", " failed to extract computed-column expressions: ") + e.getMessage());
+		}
+	}
+
+	/**
 	 * 表注释走sys.extended_properties(JDBC元数据不返回表注释)
 	 */
 	@Override
 	public String getTableRemark(DbSession db, String tableName) throws SQLException {
-		// nvarchar保留中文注释(历史版本cast成varchar会丢失非ASCII字符)
+		// nvarchar保留中文注释(历史版本cast成varchar会丢失非ASCII字符);
+		// 扩展属性限定MS_Description(表上可有多个扩展属性),配置schema时按schema过滤
+		// (不同schema同名表注释不得串扰),与columnExtras写法对齐
+		String schema = db.getSchema();
+		boolean hasSchema = StringUtil.isNotBlank(schema);
 		String sql = "select cast(isnull(f.value,'') as nvarchar(1000)) COMMENTS"
 				+ " from syscolumns a"
 				+ " inner join sysobjects d on a.id=d.id and d.xtype in ('U','V') and d.name<>'dtproperties'"
-				+ " left join sys.extended_properties f on d.id=f.major_id and f.minor_id=0"
-				+ " where a.colorder=1 and d.name=?";
+				+ " left join sys.extended_properties f on d.id=f.major_id and f.minor_id=0 and f.name='MS_Description'"
+				+ (hasSchema ? " inner join sys.schemas s on d.uid=s.schema_id" : "")
+				+ " where a.colorder=1 and d.name=?"
+				+ (hasSchema ? " and s.name=?" : "");
 		try (PreparedStatement pst = db.getConnection().prepareStatement(sql)) {
 			pst.setString(1, tableName);
+			if (hasSchema) {
+				pst.setString(2, schema);
+			}
 			try (ResultSet rs = pst.executeQuery()) {
 				// 换行归一,避免多行注释破坏单行注解
 				return rs.next() ? org.sagacity.quickvo.utils.StringUtil.clearMistyChars(rs.getString("COMMENTS"), " ")

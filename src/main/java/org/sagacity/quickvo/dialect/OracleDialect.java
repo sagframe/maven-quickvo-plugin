@@ -39,10 +39,11 @@ public class OracleDialect extends JdbcDialect {
 			return super.listTables(db);
 		}
 		// 配置了schema时按all_tab_comments.owner过滤,保证表清单与列查询(JdbcDialect按schema过滤)
-		// 视角一致,支持DBA账号为其它用户schema生成;未配置时保持user_tab_comments当前用户视角
+		// 视角一致,支持DBA账号为其它用户schema生成;未配置时保持user_tab_comments当前用户视角。
+		// 回收站表(DROP未purge)以BIN$...==形态存在,名字非法Java标识符会使构建失败,须排除
 		String schema = db.getSchema();
-		String sql = schema == null ? "select * from user_tab_comments"
-				: "select * from all_tab_comments where owner = ?";
+		String sql = schema == null ? "select * from user_tab_comments where table_name not like 'BIN$%'"
+				: "select * from all_tab_comments where owner = ? and table_name not like 'BIN$%'";
 		try (PreparedStatement pst = db.getConnection().prepareStatement(sql)) {
 			if (schema != null) {
 				pst.setString(1, schema);
@@ -102,7 +103,7 @@ public class OracleDialect extends JdbcDialect {
 					}
 				}
 			}
-			return new TablePartition(type.trim().toUpperCase(), String.join(",", keyColumns),
+			return new TablePartition(type.trim().toUpperCase(java.util.Locale.ROOT), String.join(",", keyColumns),
 					loadPartitionDefs(db, tableName, schema));
 		} catch (Exception e) {
 			logger.warning(Msg.get("提取表:", "Extract table: ") + tableName

@@ -10,6 +10,7 @@ import java.util.Map;
 import org.sagacity.quickvo.datasource.DbSession;
 import org.sagacity.quickvo.datasource.DbType;
 import org.sagacity.quickvo.model.TableColumnMeta;
+import org.sagacity.quickvo.model.TableMeta;
 import org.sagacity.quickvo.utils.Msg;
 
 /**
@@ -22,6 +23,16 @@ public class DmDialect extends JdbcDialect {
 
 	public DmDialect(DbType dbType) {
 		super(dbType);
+	}
+
+	@Override
+	public List<TableMeta> listTables(DbSession db) throws SQLException {
+		// 达梦SYSDBA等业务schema内含##HISTOGRAMS_TABLE等##前缀系统统计表(库内部表,
+		// 真库实测未配schema时SYSDBA下41表中4张为##表),##命名不构成合法Java类名;
+		// schema级系统过滤盖不住业务schema内的系统表,故表级排除(##前缀不可能是业务表)
+		List<TableMeta> tables = super.listTables(db);
+		tables.removeIf(t -> t.getTableName() != null && t.getTableName().startsWith("##"));
+		return tables;
 	}
 
 	@Override
@@ -104,7 +115,7 @@ public class DmDialect extends JdbcDialect {
 					}
 				}
 			}
-			return new TablePartition(type.trim().toUpperCase(), String.join(",", keyColumns),
+			return new TablePartition(type.trim().toUpperCase(java.util.Locale.ROOT), String.join(",", keyColumns),
 					loadPartitionDefs(db, tableName, schema));
 		} catch (Exception e) {
 			logger.warning(Msg.get("提取表:", "Extract table: ") + tableName

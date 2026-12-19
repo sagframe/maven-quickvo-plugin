@@ -7,6 +7,8 @@ import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import org.sagacity.quickvo.model.TableConstractModel;
+
 /**
  * 重新生成时的注解继承:解析已生成的实体文件,提取无法从表结构推导的sqltoy语义注解,
  * 随下次生成稳定输出,避免改表重新生成冲掉手工配置。
@@ -49,17 +51,15 @@ public class AnnotationCarryOver {
 	 */
 	private static final Pattern FIELD_BLOCK = Pattern.compile(
 			"((?:" + ANNOTATION_UNIT + GAP_LINES + ")+)" + GAP_LINES
-					+ "[\\t ]*(?:protected|private)\\s+[\\w.<>\\[\\]]+\\s+(\\w+)\\s*(?:=[^;]*)?;");
+					+ "[\\t ]*(?:protected|private)\\s+[\\w.<>\\[\\],? ]+\\s+(\\w+)\\s*(?:=[^;]*)?;");
 
 	/** 类级注解块:类声明前的注解行(兼容缩进、折行、夹注释,以及abstract/final/static修饰符) */
 	private static final Pattern CLASS_ANNOTATIONS = Pattern
 			.compile("((?:" + ANNOTATION_UNIT + GAP_LINES + ")+)public\\s+(?:(?:abstract|final|static)\\s+)*class\\s",
 					Pattern.MULTILINE);
 
-	/** 白名单相关import;捕获组1=完整import路径(用\s+兼容import后多空格,避免substring硬编码偏移带入前导空格) */
-	private static final Pattern WHITELIST_IMPORT = Pattern.compile(
-			"^import\\s+(org\\.sagacity\\.sqltoy\\.config\\.annotation\\.(?:DataVersion|Secure|SecureConfig|Tenant|Sharding"
-					+ "|Translate|Translates|SqlToyFieldAlias|OneToOne|OneToMany|BusinessId));");
+	/** 旧文件中的全部普通import(非static);继承注解体内引用到的类型据此补import(见addCarryImports) */
+	private static final Pattern ANY_IMPORT = Pattern.compile("^import\\s+(?!static\\b)([\\w.$]+)\\s*;");
 
 	/** 解析结果 */
 	public static class CarryOverResult {
@@ -71,8 +71,11 @@ public class AnnotationCarryOver {
 		public final Map<String, String> oneToManyByField = new LinkedHashMap<>();
 		/** BusinessId字段名(小写)->注解原文 */
 		public final Map<String, String> businessIdByField = new LinkedHashMap<>();
-		/** 白名单注解的import */
-		public final List<String> imports = new ArrayList<>();
+		/**
+		 * 旧文件中的全部普通import(注解体引用类型时按需补入:外层/嵌套注解、type=Dict.class的成员类、
+		 * 枚举等),避免只导入外层注解导致编译失败
+		 */
+		public final List<String> allImports = new ArrayList<>();
 	}
 
 	/**
@@ -84,10 +87,10 @@ public class AnnotationCarryOver {
 		}
 		CarryOverResult result = new CarryOverResult();
 		for (String line : existingContent.split("\\r\\n|\\n")) {
-			String trimmed = line.trim();
-			Matcher importMatcher = WHITELIST_IMPORT.matcher(trimmed);
-			if (importMatcher.matches()) {
-				result.imports.add(importMatcher.group(1));
+			// find而非matches:import行带行尾注释(; // note)时仍须收集,与注解正则的容错标准一致
+			Matcher anyImportMatcher = ANY_IMPORT.matcher(line.trim());
+			if (anyImportMatcher.find()) {
+				result.allImports.add(anyImportMatcher.group(1));
 			}
 		}
 		// 类级注解
@@ -100,7 +103,7 @@ public class AnnotationCarryOver {
 		// 字段级注解
 		Matcher fieldMatcher = FIELD_BLOCK.matcher(existingContent);
 		while (fieldMatcher.find()) {
-			String fieldName = fieldMatcher.group(2).toLowerCase();
+			String fieldName = fieldMatcher.group(2).toLowerCase(java.util.Locale.ROOT);
 			for (String annotation : mergeAnnotationLines(fieldMatcher.group(1))) {
 				if (!collect(annotation, null)) {
 					continue;
@@ -118,7 +121,130 @@ public class AnnotationCarryOver {
 	}
 
 	/**
-	 * 注解块原文→注解条目列表:以行首@起始新条目,不以@开头的缩进行视为上一注解的折行续文合并;
+	 * 把一段注解文本(可含多条注解、折行续文、夹注释)按条拆开,供同名去重与合并。
+	 * 作用对象是extra-annotations配置文本及其已拼装产物,与mergeAnnotationLines(解析旧文件用)不同:
+	 * 配置文本要原样输出到产物,故保留每条注解的折行/缩进与注解之间的注释行,只归一换行,不压行不丢弃。
+	 * 切分仅按结构识别:行首@起始且上一条括号已闭合才开新条,其余行(续文/注释/空行)归属当前条;
+	 * 首个注解之前的注释行独立成条(无注解名,不参与同名去重)。
+	 * 行分隔符优先按"\r\n\t"识别:与调用方String.join("\r\n\t", ..)的拼装约定互逆,
+	 * 对已拼装文本再拆分(重生成去重路径)得到相同条目,重生成结果稳定
+	 */
+	public static List<String> splitAnnotations(String block) {
+		List<String> entries = new ArrayList<>();
+		if (block == null || block.isEmpty()) {
+			return entries;
+		}
+		List<String> current = null;
+		StringBuilder brackets = new StringBuilder();
+		boolean unbalanced = false;
+		for (String line : block.split("\\r\\n\\t|\\r\\n|\\n")) {
+			String trimmed = line.trim();
+			if (current == null || (trimmed.startsWith("@") && !unbalanced)) {
+				if (current != null) {
+					entries.add(String.join("\r\n\t", current));
+				}
+				current = new ArrayList<>();
+				brackets.setLength(0);
+			}
+			current.add(line);
+			// 括号闭合只看代码:整行注释不参与,行尾//注释/行内块注释/字符串字面量剔除后再计数
+			if (!trimmed.startsWith("//") && !trimmed.startsWith("/*") && !trimmed.startsWith("*")) {
+				brackets.append(line.replaceAll("\"(?:\\\\.|[^\"\\\\])*\"", "\"\"")
+						.replaceAll("/\\*.*?\\*/", "").replaceAll("//.*$", ""));
+				unbalanced = isUnbalanced(brackets);
+			}
+		}
+		if (current != null) {
+			entries.add(String.join("\r\n\t", current));
+		}
+		return entries;
+	}
+
+	/**
+	 * 将旧 @OneToMany 注解中的手工调优参数回填到按最新表结构推导出的关联模型。
+	 * delete 未出现在旧注解中时保留外键推导结果(兼容旧版本不输出 delete=false 的产物),
+	 * 但显式 delete=false 必须覆盖数据库外键的 ON DELETE CASCADE 推导结果;
+	 * notNullField 同样属于手工调优,一并继承。
+	 */
+	public static void applyOneToManyTuning(TableConstractModel exportTable, String annotation) {
+		if (exportTable == null || annotation == null) {
+			return;
+		}
+		String load = attributeValue(annotation, "load");
+		if (load != null) {
+			exportTable.setLoad(load);
+		}
+		String update = attributeValue(annotation, "update");
+		if (update != null) {
+			exportTable.setUpdateSql(update);
+		}
+		String orderBy = attributeValue(annotation, "orderBy");
+		if (orderBy != null) {
+			exportTable.setOrderBy(orderBy);
+		}
+		String notNullField = attributeValue(annotation, "notNullField");
+		if (notNullField != null) {
+			exportTable.setNotNullField(notNullField);
+		}
+		String delete = booleanAttributeValue(annotation, "delete");
+		if (delete != null) {
+			exportTable.setDeleteRule(Boolean.parseBoolean(delete) ? 1 : 0);
+			// 记下"显式指定":模板据此输出delete=false,否则下一次重生成会把false当成未调优
+			exportTable.setDeleteRuleExplicit(true);
+		}
+	}
+
+	/**
+	 * 为将被继承的注解补齐其引用的所有import:外层注解(@Translates)、嵌套注解(@Translate/@Secure)、
+	 * 注解成员类(如 type=Dict.class、枚举 SecureType.MASK)。仅按注解简单名补import时,
+	 * 容器注解/带Class成员的注解继承后产物会缺import无法编译。
+	 */
+	public static void addCarryImports(List<String> impList, CarryOverResult carried, String annotation) {
+		if (impList == null || carried == null || annotation == null) {
+			return;
+		}
+		// 去掉字符串/字符字面量,避免其中的文本被误当类型引用
+		String code = annotation.replaceAll("\"(?:\\\\.|[^\"\\\\])*\"", "\"\"")
+				.replaceAll("'(?:\\\\.|[^'\\\\])*'", "''");
+		for (String imp : carried.allImports) {
+			int dot = imp.lastIndexOf('.');
+			if (dot < 0 || impList.contains(imp)) {
+				continue;
+			}
+			String simpleName = imp.substring(dot + 1);
+			if (simpleName.isEmpty()) {
+				continue;
+			}
+			// 前面是'.'说明注解里写的是全限定名,无需import;其余位置出现短类型名即需导入
+			Pattern reference = Pattern.compile("(?<![\\w$.])" + Pattern.quote(simpleName) + "(?![\\w$])");
+			if (reference.matcher(code).find()) {
+				impList.add(imp);
+			}
+		}
+	}
+
+	/**
+	 * 读取注解中的字符串属性(保留原文中的Java转义序列,写回模板后仍是合法字面量);
+	 * 属性名须完整匹配,避免把 load 误命中到其它名字包含 load 的属性上。
+	 */
+	private static String attributeValue(String annotation, String attributeName) {
+		Matcher matcher = Pattern
+				.compile("(?<![\\w$])" + Pattern.quote(attributeName) + "(?![\\w$])\\s*=\\s*\"((?:\\\\.|[^\"\\\\])*)\"")
+				.matcher(annotation);
+		return matcher.find() ? matcher.group(1) : null;
+	}
+
+	/** 读取注解中的布尔属性(true/false);未出现返回null(区别于显式false) */
+	private static String booleanAttributeValue(String annotation, String attributeName) {
+		Matcher matcher = Pattern.compile(
+				"(?<![\\w$])" + Pattern.quote(attributeName) + "(?![\\w$])\\s*=\\s*(true|false)\\b",
+				Pattern.CASE_INSENSITIVE).matcher(annotation);
+		return matcher.find() ? matcher.group(1) : null;
+	}
+
+	/**
+	 * 解析旧文件用:注解块原文→注解条目列表(压成单行,跳过夹在注解间的注释行)。
+	 * 以行首@起始新条目,不以@开头的缩进行视为上一注解的折行续文合并;
 	 * 保证跨行书写的注解(如@Translate(key="x"\n\t,type=Y.class))完整继承而非截断。
 	 * 前一注解括号未闭合时,行首@开头的续行是容器注解的折行成员(如
 	 * @Translates({@Translate(..),\n\t@Translate(..)}),IDE格式化常见形态),

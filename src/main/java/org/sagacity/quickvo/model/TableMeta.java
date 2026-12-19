@@ -85,9 +85,9 @@ public class TableMeta implements Serializable {
 	}
 
 	public void setTableRemark(String tableRemark) {
-		if (tableRemark != null) {
-			this.tableRemark = tableRemark.replaceAll("\"", "'");
-		}
+		// 保留数据库原始表备注(含双引号/反斜杠);注解转义由QuickVoRunner统一调用escapeComment完成。
+		// 历史上在此把双引号替换成单引号,会导致表备注内容与库内不一致(字段备注却保留双引号)
+		this.tableRemark = tableRemark;
 	}
 
 	public String getSchema() {

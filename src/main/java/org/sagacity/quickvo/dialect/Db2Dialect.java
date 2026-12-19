@@ -103,23 +103,75 @@ public class Db2Dialect extends JdbcDialect {
 	}
 
 	/**
-	 * 列信息:super走JDBC提取,之后按分区表达式的键列清单回标partitionKey
-	 * (db2的分区键标记无extras通道,JDBC元数据也不含此信息)
+	 * 列信息:super走JDBC提取,之后回标分区键与生成列
+	 * (db2的分区键/生成列标记无extras通道,JDBC元数据也不含此信息)
 	 */
 	@Override
 	public List<TableColumnMeta> getColumns(DbSession db, String tableName, boolean toUpperCase) throws SQLException {
 		List<TableColumnMeta> columns = super.getColumns(db, tableName, toUpperCase);
 		TablePartition partition = getTablePartition(db, tableName);
-		if (partition == null || partition.expression() == null) {
-			return columns;
-		}
-		for (String keyColumn : TablePartition.keyColumns(partition.expression())) {
-			for (TableColumnMeta colMeta : columns) {
-				if (colMeta.getColName() != null && colMeta.getColName().equalsIgnoreCase(keyColumn)) {
-					colMeta.setPartitionKey(true);
+		if (partition != null && partition.expression() != null) {
+			for (String keyColumn : TablePartition.keyColumns(partition.expression())) {
+				for (TableColumnMeta colMeta : columns) {
+					if (colMeta.getColName() != null && colMeta.getColName().equalsIgnoreCase(keyColumn)) {
+						colMeta.setPartitionKey(true);
+					}
 				}
 			}
 		}
+		markGeneratedColumns(db, tableName, columns);
 		return columns;
+	}
+
+	/**
+	 * db2生成列SYSCAT.COLUMNS.TEXT形如"AS (BASE_VAL * 2)"或
+	 * "GENERATED ALWAYS AS (...)",去掉前缀后保留表达式本体(含括号)
+	 */
+	static String generatedExpression(String text) {
+		if (StringUtil.isBlank(text)) {
+			return null;
+		}
+		String expression = text.trim();
+		expression = expression.replaceFirst("(?is)^GENERATED\\s+ALWAYS\\s+AS\\s*", "");
+		expression = expression.replaceFirst("(?is)^AS\\s*", "");
+		return StringUtil.isBlank(expression) ? null : expression;
+	}
+
+	/**
+	 * db2生成列回标(真库实测:SYSCAT.COLUMNS.GENERATED='A',但identity列同为'A'须按
+	 * IDENTITY<>'Y'排除,'D'为隐式默认非计算列):db2计算列均为STORED形态;
+	 * 未标记则产物会把生成列当普通列纳入insert/update(库端不接受显式赋值)
+	 */
+	private void markGeneratedColumns(DbSession db, String tableName, List<TableColumnMeta> columns)
+			throws SQLException {
+		String schema = db.getSchema();
+		String realSchema = StringUtil.isNotBlank(schema) ? schema.toUpperCase(Locale.ROOT) : null;
+		String sql = "SELECT colname, text FROM syscat.columns WHERE tabname = ? AND generated = 'A' AND identity <> 'Y'";
+		if (realSchema != null) {
+			sql = sql.concat(" AND tabschema = ?");
+		}
+		try (PreparedStatement pst = db.getConnection().prepareStatement(sql)) {
+			pst.setString(1, tableName.toUpperCase(Locale.ROOT));
+			if (realSchema != null) {
+				pst.setString(2, realSchema);
+			}
+			try (ResultSet rs = pst.executeQuery()) {
+				while (rs.next()) {
+					String genCol = rs.getString(1);
+					String expression = generatedExpression(rs.getString(2));
+					for (TableColumnMeta colMeta : columns) {
+						if (colMeta.getColName() != null && colMeta.getColName().equalsIgnoreCase(genCol)) {
+							colMeta.setGeneratedType(2);
+							if (expression != null) {
+								colMeta.setColDefault(expression);
+							}
+						}
+					}
+				}
+			}
+		} catch (Exception e) {
+			logger.warning(Msg.get("提取表:", "Extract table: ") + tableName
+					+ Msg.get(" 生成列标记失败:", " failed to mark generated columns: ") + e.getMessage());
+		}
 	}
 }

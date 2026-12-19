@@ -94,4 +94,28 @@ public class SchemaCatalogNormalizerTest {
 		assertNull(SchemaCatalogNormalizer.normalize(DbType.MYSQL, "  ", null, List.of())[0]);
 		assertNull(SchemaCatalogNormalizer.normalize(DbType.ORACLE, null, "", List.of())[1]);
 	}
+
+	@Test
+	public void oracleUnmatchedSchemaShouldStillUppercaseByConvention() {
+		// schema清单可能被截断(DbSession最多探测50个):非空但未命中时oracle系仍须按惯例大写化,
+		// 否则>50用户的库上小写schema配置恒查空且提示误导
+		assertArrayEquals(new String[] { null, "SCOTT" },
+				SchemaCatalogNormalizer.normalize(DbType.ORACLE, null, "scott", List.of("SYS", "SYSTEM")));
+		// pg系无大写惯例:未命中保持原样
+		assertArrayEquals(new String[] { null, "MySchema" },
+				SchemaCatalogNormalizer.normalize(DbType.POSTGRESQL, null, "MySchema", List.of("public")));
+	}
+
+	@Test
+	public void iotdbShouldTreatDatabaseAsSchemaAndDropCatalog() {
+		assertArrayEquals(new String[] { null, "sqltoy_iotdb_probe" },
+				SchemaCatalogNormalizer.normalize(DbType.IOTDB, null, "sqltoy_iotdb_probe",
+						List.of("information_schema", "sqltoy_iotdb_probe")));
+		// 误配到catalog同样挪到schema(驱动只认schema)
+		assertArrayEquals(new String[] { null, "sqltoy_iotdb_probe" },
+				SchemaCatalogNormalizer.normalize(DbType.IOTDB, "SQltoy_IoTDB_Probe", null,
+						List.of("information_schema", "sqltoy_iotdb_probe")));
+		assertArrayEquals(new String[] { null, "sqltoy_iotdb_probe" },
+				SchemaCatalogNormalizer.normalize(DbType.IOTDB, "Apache IoTDB", "sqltoy_iotdb_probe", List.of()));
+	}
 }

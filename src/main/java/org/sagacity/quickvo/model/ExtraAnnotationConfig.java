@@ -44,7 +44,9 @@ public class ExtraAnnotationConfig {
 
 	public void addFieldAnnotation(String column, String annotation) {
 		// 列名归一:剔除_和-,统一小写,与业务主键列匹配逻辑一致
-		fieldAnnotations.put(column.replaceAll("\\_|\\-", "").toLowerCase(), annotation);
+		String key = column.replaceAll("\\_|\\-", "").toLowerCase(java.util.Locale.ROOT);
+		// 同一table下同一列可写多条field-annotation:保留全部(后配置同名注解由生成阶段覆盖)
+		fieldAnnotations.merge(key, annotation, (existing, added) -> existing + "\r\n" + added);
 	}
 
 	public List<String> getImports() {

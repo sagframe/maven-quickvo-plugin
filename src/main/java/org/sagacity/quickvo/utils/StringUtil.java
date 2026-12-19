@@ -17,20 +17,26 @@ public class StringUtil {
 	/**
 	 * 数据库备注 → 转成可直接放入 Java 双引号字符串字面量的内容:
 	 * 转义反斜杠、双引号,以及换行/制表/回车等控制字符(避免多行备注导致生成的实体无法编译)。
-	 * 已成对的 \\ 保持原样(避免对已转义内容二次转义);单引号、正斜杠等原样保留。
+	 * 入参是数据库原始文本,每个反斜杠一律加倍(连续反斜杠逐个处理,不做"已成对保持原样"假设,
+	 * 否则字面含两个反斜杠的备注会被误判为已转义而丢失一个);单引号、正斜杠等原样保留。
 	 */
 	public static String escapeComment(String commentStr) {
-		if (commentStr == null || commentStr.isEmpty()) {
-			return commentStr;
+		return escapeJavaString(commentStr);
+	}
+
+	/**
+	 * 任意文本 → 可直接放入 Java 双引号字符串字面量的内容(转义反斜杠/双引号/换行/制表等控制字符)。
+	 * 与{@link #escapeComment}同一实现,单独命名用于注解值(表名/列名/索引名/引擎参数)等非注释场景
+	 */
+	public static String escapeJavaString(String text) {
+		if (text == null || text.isEmpty()) {
+			return text;
 		}
-		StringBuilder sb = new StringBuilder(commentStr.length() + 20);
-		char[] chars = commentStr.toCharArray();
+		StringBuilder sb = new StringBuilder(text.length() + 20);
+		char[] chars = text.toCharArray();
 		for (int i = 0; i < chars.length; i++) {
 			char c = chars[i];
-			if (c == '\\' && i < chars.length - 1 && chars[i + 1] == '\\') {
-				sb.append("\\\\");
-				i++;
-			} else if (c == '\\') {
+			if (c == '\\') {
 				sb.append("\\\\");
 			} else if (c == '"') {
 				sb.append("\\\"");
@@ -63,6 +69,37 @@ public class StringUtil {
 
 	public static String trim(String str) {
 		return str == null ? null : str.trim();
+	}
+
+	/**
+	 * XML属性/配置属性的布尔解析:兼容 xsd:boolean 的 1/0,以及 yes/no、on/off、y/n。
+	 * 历史实现统一用 Boolean.parseBoolean,导致 active="1" 等 XSD 合法取值被解析为 false
+	 * (任务被静默丢弃、构建成功却零产物),故非空值一律显式判定,无法识别的值直接报配置错误
+	 *
+	 * @param value        原始值(可null/空白,返回defaultValue)
+	 * @param defaultValue 未配置时的默认值
+	 */
+	public static boolean toBoolean(String value, boolean defaultValue) {
+		if (value == null || value.trim().isEmpty()) {
+			return defaultValue;
+		}
+		switch (value.trim().toLowerCase(Locale.ROOT)) {
+		case "true":
+		case "1":
+		case "yes":
+		case "y":
+		case "on":
+			return true;
+		case "false":
+		case "0":
+		case "no":
+		case "n":
+		case "off":
+			return false;
+		default:
+			throw new IllegalArgumentException(Msg.get("非法的布尔值:", "Invalid boolean value: ") + value
+					+ Msg.get("(可用:true/false/1/0/yes/no/on/off)", " (expected true/false/1/0/yes/no/on/off)"));
+		}
 	}
 
 	/**
@@ -172,13 +209,35 @@ public class StringUtil {
 	}
 
 	public static String subStart(String source, String start) {
-		if (isBlank(start)) {
+		if (isBlank(start) || source == null) {
 			return source;
 		}
-		if (source.toLowerCase(Locale.ROOT).startsWith(start.toLowerCase(Locale.ROOT))) {
+		// regionMatches逐字符忽略大小写比较,不受默认Locale影响,也不会因大小写折叠改变长度
+		if (source.regionMatches(true, 0, start, 0, start.length())) {
 			return source.substring(start.length());
 		}
 		return source;
+	}
+
+	/**
+	 * 表名剥离前缀后转驼峰:先在原始表名上按字面剥离(下划线参与匹配,支持 README 约定的
+	 * SAG_STAFF_INFO + SAG_ → StaffInfo),再回退到驼峰名比较(兼容 QuickvoDemo 这类
+	 * 不含下划线的驼峰前缀写法)。前缀匹配忽略大小写。
+	 *
+	 * @param tableName 数据库原始表名
+	 * @param substr    表名前缀(可为空)
+	 * @return 剥离前缀后的驼峰名(首字母大写)
+	 */
+	public static String subHumpStr(String tableName, String substr) {
+		String humped = toHumpStr(tableName, true, true);
+		if (isBlank(tableName) || isBlank(substr)) {
+			return humped;
+		}
+		// 忽略大小写且按字符长度匹配:避免toLowerCase改变长度(如İ)导致substring截取位置错位
+		if (tableName.regionMatches(true, 0, substr, 0, substr.length())) {
+			return toHumpStr(tableName.substring(substr.length()), true, true);
+		}
+		return subStart(humped, substr);
 	}
 
 	/**

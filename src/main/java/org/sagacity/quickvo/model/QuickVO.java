@@ -20,11 +20,6 @@ public class QuickVO implements Serializable {
 	private static final long serialVersionUID = -4193572162508638354L;
 
 	/**
-	 * 
-	 */
-	private boolean selectFields = true;
-
-	/**
 	 * 表类型：table 和 view 视图
 	 */
 	private String type = "table";
@@ -583,20 +578,6 @@ public class QuickVO implements Serializable {
 
 	public void setReturnSelf(boolean returnSelf) {
 		this.returnSelf = returnSelf;
-	}
-
-	/**
-	 * @return the selectFields
-	 */
-	public boolean isSelectFields() {
-		return selectFields;
-	}
-
-	/**
-	 * @param selectFields the selectFields to set
-	 */
-	public void setSelectFields(boolean selectFields) {
-		this.selectFields = selectFields;
 	}
 
 	public boolean isLombok() {

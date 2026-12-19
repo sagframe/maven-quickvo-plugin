@@ -125,8 +125,8 @@ public class BusinessIdConfig implements Serializable {
 	}
 
 	/**
-	 * @param relatedColumn
-	 *            the relatedColumn to set
+	 * @param relatedColumns
+	 *            the relatedColumns to set
 	 */
 	public void setRelatedColumns(String[] relatedColumns) {
 		this.relatedColumns = relatedColumns;

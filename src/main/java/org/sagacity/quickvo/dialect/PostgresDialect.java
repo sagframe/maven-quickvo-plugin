@@ -29,6 +29,8 @@ public class PostgresDialect extends JdbcDialect {
 	/** openGauss系(og/opengauss5/vastbase)无pg_partitioned_table目录,分区元数据在pg_partition(pg_get_partkeydef也不存在);
 	 * 方言实例级缓存探测结果(一个会话一个方言实例,免每表重复探测) */
 	private Boolean vanillaPartitionCatalog;
+	/** information_schema.columns.is_generated是否可用(openGauss 5.0有;老PG可能无) */
+	private Boolean generatedColumnInfoSchema;
 
 	public PostgresDialect(DbType dbType) {
 		super(dbType);
@@ -46,6 +48,20 @@ public class PostgresDialect extends JdbcDialect {
 			}
 		}
 		return vanillaPartitionCatalog;
+	}
+
+	/** information_schema.columns.is_generated是否可用(openGauss生成列走此通道,pg_attribute无attgenerated) */
+	private boolean hasGeneratedColumnInfoSchema(DbSession db) {
+		if (generatedColumnInfoSchema == null) {
+			try (PreparedStatement pst = db.getConnection()
+					.prepareStatement("select is_generated from information_schema.columns where 1=0")) {
+				pst.executeQuery();
+				generatedColumnInfoSchema = true;
+			} catch (Exception e) {
+				generatedColumnInfoSchema = false;
+			}
+		}
+		return generatedColumnInfoSchema;
 	}
 
 	@Override
@@ -73,7 +89,9 @@ public class PostgresDialect extends JdbcDialect {
 		if (StringUtil.isNotBlank(schema)) {
 			sql = sql.concat(" AND n.nspname=? ");
 		} else {
-			sql = sql.concat(" AND c.relname NOT LIKE 'pg_%' AND n.nspname NOT LIKE 'pg_%' ");
+			// 未配置schema:排除系统schema,避免把 information_schema 的视图当业务表生成
+			sql = sql.concat(" AND c.relname NOT LIKE 'pg_%' AND n.nspname NOT LIKE 'pg_%'")
+					.concat(" AND n.nspname <> 'information_schema'");
 		}
 		try (PreparedStatement pst = db.getConnection().prepareStatement(sql)) {
 			if (StringUtil.isNotBlank(schema)) {
@@ -133,7 +151,7 @@ public class PostgresDialect extends JdbcDialect {
 				case "r" -> "RANGE";
 				case "l" -> "LIST";
 				case "h" -> "HASH";
-				default -> rs.getString(1).toUpperCase();
+				default -> rs.getString(1).toUpperCase(java.util.Locale.ROOT);
 				};
 				return new TablePartition(strategy, rs.getString(2));
 			}
@@ -177,7 +195,7 @@ public class PostgresDialect extends JdbcDialect {
 						case "r", "i" -> "RANGE";
 						case "l" -> "LIST";
 						case "h" -> "HASH";
-						default -> rs.getString(1).toUpperCase();
+						default -> rs.getString(1).toUpperCase(java.util.Locale.ROOT);
 						};
 						if (rs.getString(2) != null) {
 							java.util.regex.Matcher m = PARTITION_BY_PATTERN.matcher(rs.getString(2));
@@ -229,7 +247,8 @@ public class PostgresDialect extends JdbcDialect {
 	}
 
 	@Override
-	protected Map<String, TableColumnMeta> columnExtras(DbSession db, String tableName) throws SQLException {		String schema = db.getSchema();
+	protected Map<String, TableColumnMeta> columnExtras(DbSession db, String tableName) throws SQLException {
+		String schema = db.getSchema();
 		String catalog = db.getCatalog();
 		if (StringUtil.isBlank(schema)) {
 			schema = catalog;
@@ -238,39 +257,53 @@ public class PostgresDialect extends JdbcDialect {
 		// openGauss系无该目录(整个join会让查询报错回退JDBC,注释/默认值/生成列全丢),
 		// 改去掉该join,分区键在查询后按getTablePartition表达式的键列清单回标
 		boolean vanilla = hasVanillaPartitionCatalog(db);
-		String sql = vanilla ? """
-				SELECT
-				    a.attname AS COLUMN_NAME,
-				    d.description AS COMMENTS,
-				    CASE WHEN a.attgenerated = 's' THEN 2 ELSE 0 END AS GENERATED_TYPE,
-				    CASE WHEN p.partattrs IS NOT NULL AND a.attnum = ANY(p.partattrs) THEN 1 ELSE 0 END AS IS_PARTITION_KEY,
-				    pg_get_expr(ad.adbin, ad.adrelid) AS DATA_DEFAULT
-				FROM
-				    pg_class c
-				JOIN pg_namespace n ON c.relnamespace = n.oid
-				JOIN pg_attribute a ON c.oid = a.attrelid
-				LEFT JOIN pg_description d ON c.oid = d.objoid AND a.attnum = d.objsubid
-				LEFT JOIN pg_attrdef ad ON c.oid = ad.adrelid AND a.attnum = ad.adnum
-				LEFT JOIN pg_partitioned_table p ON c.oid = p.partrelid
-				WHERE  a.attnum > 0
-				      AND NOT a.attisdropped
-				      AND c.relname = ?"""
-				: """
-				SELECT
-				    a.attname AS COLUMN_NAME,
-				    d.description AS COMMENTS,
-				    0 AS GENERATED_TYPE,
-				    0 AS IS_PARTITION_KEY,
-				    pg_get_expr(ad.adbin, ad.adrelid) AS DATA_DEFAULT
-				FROM
-				    pg_class c
-				JOIN pg_namespace n ON c.relnamespace = n.oid
-				JOIN pg_attribute a ON c.oid = a.attrelid
-				LEFT JOIN pg_description d ON c.oid = d.objoid AND a.attnum = d.objsubid
-				LEFT JOIN pg_attrdef ad ON c.oid = ad.adrelid AND a.attnum = ad.adnum
-				WHERE  a.attnum > 0
-				      AND NOT a.attisdropped
-				      AND c.relname = ?""";
+		String sql;
+		if (vanilla) {
+			sql = """
+					SELECT
+					    a.attname AS COLUMN_NAME,
+					    d.description AS COMMENTS,
+					    CASE WHEN a.attgenerated = 's' THEN 2 ELSE 0 END AS GENERATED_TYPE,
+					    CASE WHEN p.partattrs IS NOT NULL AND a.attnum = ANY(p.partattrs) THEN 1 ELSE 0 END AS IS_PARTITION_KEY,
+					    pg_get_expr(ad.adbin, ad.adrelid) AS DATA_DEFAULT
+					FROM
+					    pg_class c
+					JOIN pg_namespace n ON c.relnamespace = n.oid
+					JOIN pg_attribute a ON c.oid = a.attrelid
+					LEFT JOIN pg_description d ON c.oid = d.objoid AND a.attnum = d.objsubid
+					LEFT JOIN pg_attrdef ad ON c.oid = ad.adrelid AND a.attnum = ad.adnum
+					LEFT JOIN pg_partitioned_table p ON c.oid = p.partrelid
+					WHERE  a.attnum > 0
+					      AND NOT a.attisdropped
+					      AND c.relname = ?""";
+		} else {
+			// openGauss 5.0没有pg_attribute.attgenerated,但information_schema.columns.is_generated可用;
+			// 生成列表达式仍由pg_get_expr提供,此处补GENERATED_TYPE标记
+			boolean generatedInfo = hasGeneratedColumnInfoSchema(db);
+			String generatedType = generatedInfo ? "CASE WHEN ic.is_generated = 'ALWAYS' THEN 2 ELSE 0 END" : "0";
+			String generatedJoin = generatedInfo ? """
+					LEFT JOIN information_schema.columns ic
+					       ON ic.table_schema = n.nspname
+					      AND ic.table_name = c.relname
+					      AND ic.column_name = a.attname""" : "";
+			sql = """
+					SELECT
+					    a.attname AS COLUMN_NAME,
+					    d.description AS COMMENTS,
+					    %s AS GENERATED_TYPE,
+					    0 AS IS_PARTITION_KEY,
+					    pg_get_expr(ad.adbin, ad.adrelid) AS DATA_DEFAULT
+					FROM
+					    pg_class c
+					JOIN pg_namespace n ON c.relnamespace = n.oid
+					JOIN pg_attribute a ON c.oid = a.attrelid
+					LEFT JOIN pg_description d ON c.oid = d.objoid AND a.attnum = d.objsubid
+					LEFT JOIN pg_attrdef ad ON c.oid = ad.adrelid AND a.attnum = ad.adnum
+					%s
+					WHERE  a.attnum > 0
+					      AND NOT a.attisdropped
+					      AND c.relname = ?""".formatted(generatedType, generatedJoin);
+		}
 		if (StringUtil.isNotBlank(schema)) {
 			sql = sql.concat(" AND n.nspname=? ");
 		}

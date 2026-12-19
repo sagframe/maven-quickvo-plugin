@@ -49,6 +49,11 @@ import ${quickVO.voExtends};
 <#if (quickVO.apiDocContent?exists)>
 ${quickVO.apiDocContent}
 </#if>
+<#if (quickVO.extraClassAnnotations?exists && quickVO.extraClassAnnotations?size>0)>
+<#list quickVO.extraClassAnnotations as extraAnn>
+${extraAnn}
+</#list>
+</#if>
 <#if (quickVO.lombok)>
 @Data
 <#if (quickVO.lombokChain)>
@@ -88,6 +93,9 @@ public class ${quickVO.voName} implements Serializable {
 	/**
 	 * ${(column.colRemark!"")?replace("*/","*\\/")}
 	 */
+	</#if>
+	<#if (column.extraAnnotations?exists && column.extraAnnotations!='')>
+	${column.extraAnnotations}
 	</#if>
 	private ${column.resultType} ${column.colJavaName?uncap_first};
 </#if>

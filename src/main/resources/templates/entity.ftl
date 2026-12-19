@@ -5,7 +5,7 @@ package ${quickVO.entityPackage};
 
 import java.io.Serializable;
 import org.sagacity.sqltoy.model.JdbcTypes;
-<#if (quickVO.selectFields==true||quickVO.exportTables?exists)>
+<#if (quickVO.exportTables?exists)>
 <#if (quickVO.hasListType==false)>
 import java.util.List;
 </#if>
@@ -13,9 +13,6 @@ import java.util.ArrayList;
 </#if>
 import org.sagacity.sqltoy.config.annotation.Entity;
 import org.sagacity.sqltoy.config.annotation.SqlToyEntity;
-<#if (quickVO.selectFields==true)>
-import org.sagacity.sqltoy.callback.SelectFields;
-</#if>
 <#if (quickVO.type=="TABLE")>
 import org.sagacity.sqltoy.config.annotation.Id;
 </#if>
@@ -129,7 +126,7 @@ public class ${quickVO.entityName} implements Serializable {
 	</#if>
 	<#if (column.businessIdConfig?exists)>
 	<#assign businessId=column.businessIdConfig/>
-	@BusinessId(generator="${businessId.generator}"<#if (businessId.signature?exists)>,signature="${businessId.signature}"</#if><#if (businessId.relatedColumns?exists)>,relatedColumns={<#list businessId.relatedColumns as relatedCol><#if (relatedCol_index>0)>,</#if>"${relatedCol}"</#list>}</#if><#if (businessId.length?exists)>,length=${businessId.length}</#if><#if (businessId.sequenceSize?exists)>,sequenceSize=${businessId.sequenceSize}</#if><#if (businessId.start?exists && businessId.start>1)>,start=${businessId.start}L</#if>)
+	@BusinessId(generator="${businessId.generator}"<#if (businessId.signature?exists)>,signature="${businessId.signature}"</#if><#if (businessId.relatedColumns?exists)>,relatedColumns={<#list businessId.relatedColumns as relatedCol><#if (relatedCol_index>0)>,</#if>"${relatedCol}"</#list>}</#if><#if (businessId.length?exists)>,length=${businessId.length?c}</#if><#if (businessId.sequenceSize?exists)>,sequenceSize=${businessId.sequenceSize?c}</#if><#if (businessId.start?exists && businessId.start>1)>,start=${businessId.start?c}L</#if>)
 	</#if>
 	<#if (column.partitionKey==true && quickVO.includePartitionKey)>
 	@PartitionKey
@@ -154,7 +151,7 @@ public class ${quickVO.entityName} implements Serializable {
 	/**
 <#if isZh>	 * 主键关联子表信息<#else>	 * Child tables referencing this table's primary key</#if>
 	 */
-	@OneToMany(fields={${exportTable.pkColJavaName}},mappedFields={${exportTable.pkRefColJavaName}}<#if (exportTable.load?exists)>,load="${exportTable.load}"</#if><#if (exportTable.updateSql?exists)>,update="${exportTable.updateSql}"</#if><#if (exportTable.deleteRule==1)>,delete=true</#if><#if (exportTable.orderBy?exists)>,orderBy="${exportTable.orderBy}"</#if><#if (exportTable.notNullField?exists && exportTable.notNullField!="")>,notNullField="${exportTable.notNullField}"</#if>)
+	@OneToMany(fields={${exportTable.pkColJavaName}},mappedFields={${exportTable.pkRefColJavaName}}<#if (exportTable.load?exists)>,load="${exportTable.load}"</#if><#if (exportTable.updateSql?exists)>,update="${exportTable.updateSql}"</#if><#if (exportTable.deleteRule==1)>,delete=true<#elseif (exportTable.deleteRuleExplicit)>,delete=false</#if><#if (exportTable.orderBy?exists)>,orderBy="${exportTable.orderBy}"</#if><#if (exportTable.notNullField?exists && exportTable.notNullField!="")>,notNullField="${exportTable.notNullField}"</#if>)
 	private List<${exportTable.pkRefTableJavaName?cap_first}> ${exportTable.pkRefTableJavaName?uncap_first}<#if exportTable.pkRefTableJavaName?ends_with("s")>e</#if>s=new ArrayList<${exportTable.pkRefTableJavaName?cap_first}>();
 
 </#list>
@@ -211,7 +208,7 @@ public class ${quickVO.entityName} implements Serializable {
 		return this.${exportTable.pkRefTableJavaName?uncap_first}<#if exportTable.pkRefTableJavaName?ends_with("s")>e</#if>s;
 	}
 	
-	public void set${exportTable.pkRefTableJavaName?cap_first}s(List<${exportTable.pkRefTableJavaName?cap_first}> ${exportTable.pkRefTableJavaName?uncap_first}<#if exportTable.pkRefTableJavaName?ends_with("s")>e</#if>s)	{
+	public void set${exportTable.pkRefTableJavaName?cap_first}<#if exportTable.pkRefTableJavaName?ends_with("s")>e</#if>s(List<${exportTable.pkRefTableJavaName?cap_first}> ${exportTable.pkRefTableJavaName?uncap_first}<#if exportTable.pkRefTableJavaName?ends_with("s")>e</#if>s)	{
 		this.${exportTable.pkRefTableJavaName?uncap_first}<#if exportTable.pkRefTableJavaName?ends_with("s")>e</#if>s=${exportTable.pkRefTableJavaName?uncap_first}<#if exportTable.pkRefTableJavaName?ends_with("s")>e</#if>s;
 	}
 </#list>
@@ -229,33 +226,4 @@ public class ${quickVO.entityName} implements Serializable {
 		return columnsBuffer.toString();
 	}
 	
-<#if (quickVO.selectFields==true)>
-	/**
-	 * @TODO create entityQuery fields
-	 */
-	public static SelectFieldsImpl select() {
-		return new SelectFieldsImpl();
-	}
-	
-	public static class SelectFieldsImpl extends SelectFields {
-		private List<String> fields = new ArrayList<String>();
-
-		@Override
-		public String[] getSelectFields() {
-			String[] result = new String[fields.size()];
-			fields.toArray(result);
-			return result;
-		}
-		
-<#list quickVO.columns as column>
-	    public SelectFieldsImpl ${column.colJavaName?uncap_first}<#if (column.colJavaName?uncap_first=='notify')>_</#if><#if (column.colJavaName?uncap_first=='finalize')>_</#if><#if (column.colJavaName?uncap_first=='wait')>_</#if><#if (column.colJavaName?uncap_first=='notifyAll')>_</#if>() {
-	    	if (!fields.contains("${column.colJavaName?uncap_first}")) {
-				fields.add("${column.colJavaName?uncap_first}");
-			}
-	    	return this;
-	    }
-    
-</#list>
-	}
-</#if>
 }

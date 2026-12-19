@@ -1,5 +1,7 @@
 package org.sagacity.quickvo.model;
 
+import org.sagacity.quickvo.utils.StringUtil;
+
 /**
  * 索引信息
  * 
@@ -74,17 +76,26 @@ public class IndexModel {
 
 	public String getColumnsAry() {
 		String result = "";
+		if (columns == null || columns.length == 0) {
+			return result;
+		}
 		for (int i = 0; i < columns.length; i++) {
 			if (i > 0) {
 				result = result.concat(",");
 			}
-			result = result.concat("\"").concat(columns[i]).concat("\"");
+			// 表达式索引的COLUMN_NAME可能为null(方言侧已跳过,此处防御避免columnsAry渲染NPE);
+			// 列名按Java字符串字面量转义,含引号/反斜杠的标识符不得产出非法注解
+			result = result.concat("\"")
+					.concat(StringUtil.escapeJavaString(columns[i] == null ? "" : columns[i])).concat("\"");
 		}
 		return result;
 	}
 
 	public String getSortTypesAry() {
 		String result = "";
+		if (sortTypes == null || sortTypes.length == 0) {
+			return result;
+		}
 		for (int i = 0; i < sortTypes.length; i++) {
 			if (i > 0) {
 				result = result.concat(",");
@@ -92,7 +103,7 @@ public class IndexModel {
 			if (sortTypes[i] == null) {
 				result = result.concat("null");
 			} else {
-				result = result.concat("\"").concat(sortTypes[i]).concat("\"");
+				result = result.concat("\"").concat(StringUtil.escapeJavaString(sortTypes[i])).concat("\"");
 			}
 		}
 		return result;

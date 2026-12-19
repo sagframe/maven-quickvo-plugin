@@ -33,13 +33,14 @@ public class MySqlDialect extends JdbcDialect {
 		if (db.isPolardb()) {
 			return super.listTables(db);
 		}
-		String schema = db.getSchema();
-		String catalog = db.getCatalog();
-		String dbFilter = schema != null ? schema : catalog;
+		String dbFilter = resolveDbFilter(db);
 		StringBuilder sql = new StringBuilder(
 				"SELECT TABLE_NAME,TABLE_SCHEMA,TABLE_TYPE,TABLE_COMMENT FROM INFORMATION_SCHEMA.TABLES where 1=1 ");
 		if (dbFilter != null) {
 			sql.append(" and TABLE_SCHEMA=? ");
+		} else {
+			// 未配置catalog/schema:排除系统库,避免把 mysql/sys/information_schema 的表当业务表生成
+			sql.append(" and TABLE_SCHEMA not in ('information_schema','mysql','performance_schema','sys') ");
 		}
 		sql.append(" and ( TABLE_TYPE like '%TABLE' or TABLE_TYPE like '%VIEW')");
 		try (PreparedStatement pst = db.getConnection().prepareStatement(sql.toString())) {
@@ -57,17 +58,36 @@ public class MySqlDialect extends JdbcDialect {
 		}
 	}
 
+	/**
+	 * mysql系库名过滤:未配置catalog/schema时回退连接当前库(URL已限定),
+	 * 与JDBC getColumns的默认视角一致;否则INFORMATION_SCHEMA会查出实例上其它业务库的表,
+	 * 取列时却只查当前库,导致0列中断构建或跨库同名表元数据串扰
+	 */
+	private static String resolveDbFilter(DbSession db) {
+		String filter = db.getSchema() != null ? db.getSchema() : db.getCatalog();
+		if (filter != null) {
+			return filter;
+		}
+		try {
+			return db.getConnection().getCatalog();
+		} catch (SQLException e) {
+			// 探测失败保持原行为(仅排除系统库)
+			return null;
+		}
+	}
+
 	@Override
 	protected Map<String, TableColumnMeta> columnExtras(DbSession db, String tableName) throws SQLException {
-		String dbFilter = db.getSchema() != null ? db.getSchema()
-				: db.getCatalog();
+		String dbFilter = resolveDbFilter(db);
 		String sql = """
 				SELECT
 				    COLUMN_NAME,
 				    COLUMN_DEFAULT AS DATA_DEFAULT,
 				    COLUMN_COMMENT AS COMMENTS,
 				    CASE
-				        WHEN PARTITION_EXPRESSION IS NOT NULL AND CONCAT(' ', PARTITION_EXPRESSION, ' ') REGEXP CONCAT('[^0-9a-zA-Z_]', COLUMN_NAME, '[^0-9a-zA-Z_]')
+				        WHEN PARTITION_EXPRESSION IS NOT NULL
+				             AND CONCAT(' ', PARTITION_EXPRESSION, ' ') REGEXP CONCAT('[^0-9a-zA-Z_]', __REGEXP_COL__, '[^0-9a-zA-Z_]')
+				             AND CONCAT(' ', PARTITION_EXPRESSION, ' ') NOT REGEXP CONCAT('[^0-9a-zA-Z_]', __REGEXP_COL__, '[[:space:]]*[(]')
 				        THEN 1
 				        ELSE 0
 				    END AS IS_PARTITION_KEY,
@@ -79,12 +99,15 @@ public class MySqlDialect extends JdbcDialect {
 				                ELSE 0
 				            END
 				        ELSE 0
-				    END AS GENERATED_TYPE
+				    END AS GENERATED_TYPE,
+				    c.EXTRA AS EXTRA
 				FROM information_schema.COLUMNS c
 				LEFT JOIN information_schema.PARTITIONS p
 				    ON c.TABLE_SCHEMA = p.TABLE_SCHEMA
 				   AND c.TABLE_NAME = p.TABLE_NAME
 				WHERE c.TABLE_NAME = ?""";
+		// 列名作为REGEXP模式须转义正则元字符,含(.$等字符的列名原样拼接会误判分区键甚至查询报错
+		sql = sql.replace("__REGEXP_COL__", regexpEscapedColumn());
 		if (dbFilter != null) {
 			sql = sql.concat(" AND c.TABLE_SCHEMA=? ");
 		}
@@ -103,6 +126,124 @@ public class MySqlDialect extends JdbcDialect {
 	}
 
 	/**
+	 * MySQL表达式默认值(EXTRA含DEFAULT_GENERATED)在information_schema.COLUMNS.COLUMN_DEFAULT中
+	 * 按SQL字面量转义(引号前有反斜杠),写入defaultValue前须还原一层;
+	 * 普通字符串默认值不在此列(已是原文),不能误反转义反斜杠
+	 */
+	@Override
+	protected TableColumnMeta mapExtraRow(ResultSet rs) throws SQLException {
+		TableColumnMeta colMeta = super.mapExtraRow(rs);
+		String extra = rs.getString("EXTRA");
+		String defaultValue = colMeta.getColDefault();
+		if (defaultValue != null && extra != null
+				&& extra.toUpperCase(java.util.Locale.ROOT).contains("DEFAULT_GENERATED")) {
+			colMeta.setColDefault(unescapeGenerationExpression(defaultValue));
+		}
+		return colMeta;
+	}
+
+	/**
+	 * mysql系生成列表达式回填:mysql的COLUMN_DEF对生成列返回null,表达式在专门的
+	 * GENERATION_EXPRESSION列(information_schema.COLUMNS);单独补查而非并入extras主查询,
+	 * 避免衍生库(部分OB版本)无此列导致整条extras查询失败丢注释/默认值/分区键。
+	 * ob自身COLUMN_DEFAULT已返回表达式(colDefault非空),不会进入补查,天然兼容
+	 */
+	@Override
+	protected void fillGeneratedExpressions(DbSession db, String tableName,
+			java.util.List<TableColumnMeta> columns) throws SQLException {
+		java.util.List<TableColumnMeta> pending = new java.util.ArrayList<>();
+		for (TableColumnMeta col : columns) {
+			if (col.getGeneratedType() > 0 && StringUtil.isBlank(col.getColDefault())) {
+				pending.add(col);
+			}
+		}
+		if (pending.isEmpty()) {
+			return;
+		}
+		String dbFilter = resolveDbFilter(db);
+		String sql = "SELECT COLUMN_NAME, GENERATION_EXPRESSION FROM information_schema.COLUMNS"
+				+ " WHERE TABLE_NAME = ? AND EXTRA LIKE '%GENERATED%'";
+		if (dbFilter != null) {
+			sql = sql.concat(" AND TABLE_SCHEMA = ?");
+		}
+		try (PreparedStatement pst = db.getConnection().prepareStatement(sql)) {
+			pst.setString(1, tableName);
+			if (dbFilter != null) {
+				pst.setString(2, dbFilter);
+			}
+			try (ResultSet rs = pst.executeQuery()) {
+				while (rs.next()) {
+					String expr = rs.getString(2);
+					if (StringUtil.isNotBlank(expr)) {
+						// information_schema.GENERATION_EXPRESSION按SQL字面量转义返回(\'等),
+						// 直接写入defaultValue会被sqltoy DDL当成表达式原文,生成非法DDL,须还原一层
+						String realExpr = unescapeGenerationExpression(expr.trim());
+						for (TableColumnMeta col : pending) {
+							if (col.getColName() != null && col.getColName().equalsIgnoreCase(rs.getString(1))) {
+								col.setColDefault(realExpr);
+							}
+						}
+					}
+				}
+			}
+		} catch (Exception e) {
+			logger.warning(Msg.get("提取表:", "Extract table: ") + tableName
+					+ Msg.get(" 生成列表达式失败(衍生库可能无GENERATION_EXPRESSION列):",
+							" failed to extract generated-column expressions (no GENERATION_EXPRESSION column?): ")
+					+ e.getMessage());
+		}
+	}
+
+	/**
+	 * information_schema.GENERATION_EXPRESSION是SQL字面量转义后的文本(如\'、\\、\n),
+	 * 还原为表达式原文,供sqltoy DDL重新生成GENERATED ALWAYS AS;未知转义保持原样
+	 */
+	static String unescapeGenerationExpression(String expression) {
+		if (expression == null || expression.indexOf('\\') < 0) {
+			return expression;
+		}
+		StringBuilder result = new StringBuilder(expression.length());
+		for (int i = 0; i < expression.length(); i++) {
+			char c = expression.charAt(i);
+			if (c != '\\' || i + 1 >= expression.length()) {
+				result.append(c);
+				continue;
+			}
+			char next = expression.charAt(++i);
+			switch (next) {
+			case '0':
+				result.append('\0');
+				break;
+			case 'b':
+				result.append('\b');
+				break;
+			case 'n':
+				result.append('\n');
+				break;
+			case 'r':
+				result.append('\r');
+				break;
+			case 't':
+				result.append('\t');
+				break;
+			case 'Z':
+				result.append('\u001A');
+				break;
+			case '\\':
+			case '\'':
+			case '"':
+				result.append(next);
+				break;
+			default:
+				// \% \_ 等LIKE转义及未知序列保留反斜杠,避免改变表达式语义
+				result.append('\\').append(next);
+				break;
+			}
+		}
+		return result.toString();
+	}
+
+	/**
 	 * 分区策略:information_schema.PARTITIONS的PARTITION_METHOD+PARTITION_EXPRESSION
 	 */
 	/**
@@ -111,7 +252,10 @@ public class MySqlDialect extends JdbcDialect {
 	 */
 	private java.util.List<org.sagacity.quickvo.model.PartitionDef> loadPartitionDefs(DbSession db, String tableName) {
 		java.util.List<org.sagacity.quickvo.model.PartitionDef> defs = new java.util.ArrayList<>();
-		String dbFilter = db.getSchema() != null ? db.getSchema() : db.getCatalog();
+		// 子分区表的PARTITIONS每个子分区一行,PARTITION_NAME重复;@PartitionDef仅描述顶层分区,
+		// 不去重会把同一顶层分区重复渲染多次(2个分区+2子分区=>4个PartitionDef)
+		java.util.Set<String> seenPartitionNames = new java.util.HashSet<>();
+		String dbFilter = resolveDbFilter(db);
 		String sql = "SELECT PARTITION_NAME, PARTITION_DESCRIPTION, TABLESPACE_NAME FROM information_schema.PARTITIONS"
 				+ " WHERE TABLE_NAME = ? AND PARTITION_NAME IS NOT NULL";
 		if (dbFilter != null) {
@@ -125,6 +269,10 @@ public class MySqlDialect extends JdbcDialect {
 			}
 			try (ResultSet rs = pst.executeQuery()) {
 				while (rs.next()) {
+					String partitionName = rs.getString(1);
+					if (partitionName == null || !seenPartitionNames.add(partitionName)) {
+						continue;
+					}
 					String desc = StringUtil.trim(rs.getString(2));
 					// Doris的PARTITION_DESCRIPTION为区间形式:[('下界'), ('上界')),
 					// VALUES LESS THAN渲染取上界(右括号前最后一对引号内的值)
@@ -136,7 +284,7 @@ public class MySqlDialect extends JdbcDialect {
 							desc = desc.substring(q1 + 1, q2);
 						}
 					}
-					defs.add(new org.sagacity.quickvo.model.PartitionDef(rs.getString(1), desc,
+					defs.add(new org.sagacity.quickvo.model.PartitionDef(partitionName, desc,
 							StringUtil.trim(rs.getString(3))));
 				}
 			}
@@ -149,7 +297,7 @@ public class MySqlDialect extends JdbcDialect {
 		}
 		// SHOW PARTITIONS兜底(StarRocks的PARTITIONS视图不填充)
 		try (Statement st = db.getConnection().createStatement();
-				ResultSet rs = st.executeQuery("SHOW PARTITIONS FROM `" + tableName + "`")) {
+				ResultSet rs = st.executeQuery("SHOW PARTITIONS FROM " + quoteIdentifier(tableName))) {
 			while (rs.next()) {
 				String range = rs.getString("Range");
 				String upper = null;
@@ -173,7 +321,7 @@ public class MySqlDialect extends JdbcDialect {
 	/** SHOW CREATE TABLE分区子句兜底:PARTITION BY RANGE(TRADE_DATE)形式 */
 	private TablePartition partitionFromShowCreate(DbSession db, String tableName) {
 		try (Statement st = db.getConnection().createStatement();
-				ResultSet rs = st.executeQuery("SHOW CREATE TABLE `" + tableName + "`")) {
+				ResultSet rs = st.executeQuery("SHOW CREATE TABLE " + quoteIdentifier(tableName))) {
 			if (rs.next()) {
 				String createSql = rs.getString(2);
 				if (createSql != null) {
@@ -181,7 +329,7 @@ public class MySqlDialect extends JdbcDialect {
 							.compile("(?i)PARTITION\\s+BY\\s+(RANGE\\s+COLUMNS|LIST\\s+COLUMNS|RANGE|LIST|HASH|KEY)\\s*\\((.*)\\)")
 							.matcher(createSql);
 					if (m.find()) {
-						String strategy = m.group(1).replaceAll("\\s+", "_").toUpperCase();
+						String strategy = m.group(1).replaceAll("\\s+", "_").toUpperCase(java.util.Locale.ROOT);
 						if ("KEY".equals(strategy) || strategy.startsWith("LINEAR")) {
 							strategy = "HASH";
 						}
@@ -198,8 +346,7 @@ public class MySqlDialect extends JdbcDialect {
 
 	@Override
 	public TablePartition getTablePartition(DbSession db, String tableName) throws SQLException {
-		String dbFilter = db.getSchema() != null ? db.getSchema()
-				: db.getCatalog();
+		String dbFilter = resolveDbFilter(db);
 		String sql = "SELECT PARTITION_METHOD, PARTITION_EXPRESSION FROM information_schema.PARTITIONS"
 				+ " WHERE TABLE_NAME = ?";
 		if (dbFilter != null) {
@@ -221,7 +368,7 @@ public class MySqlDialect extends JdbcDialect {
 				if (method == null || "UNPARTITIONED".equalsIgnoreCase(method.trim())) {
 					return null;
 				}
-				method = method.toUpperCase();
+				method = method.toUpperCase(java.util.Locale.ROOT);
 				// 归一mysql分区方法名
 				String strategy = switch (method) {
 				case "RANGE COLUMNS" -> "RANGE_COLUMNS";
@@ -246,7 +393,7 @@ public class MySqlDialect extends JdbcDialect {
 	public MppTableInfo getMppTableInfo(DbSession db, String tableName) throws SQLException {
 		String createSql;
 		try (java.sql.Statement st = db.getConnection().createStatement();
-				ResultSet rs = st.executeQuery("SHOW CREATE TABLE `" + tableName + "`")) {
+				ResultSet rs = st.executeQuery("SHOW CREATE TABLE " + quoteIdentifier(tableName))) {
 			if (!rs.next()) {
 				return null;
 			}
@@ -254,13 +401,13 @@ public class MySqlDialect extends JdbcDialect {
 		} catch (Exception e) {
 			return null;
 		}
-		if (createSql == null || !createSql.toUpperCase().contains("ENGINE=OLAP")
-				&& !createSql.toUpperCase().contains("ENGINE = OLAP")) {
+		if (createSql == null || !createSql.toUpperCase(java.util.Locale.ROOT).contains("ENGINE=OLAP")
+				&& !createSql.toUpperCase(java.util.Locale.ROOT).contains("ENGINE = OLAP")) {
 			// 普通mysql表
 			return null;
 		}
 		// 在大写串上做词定位,但分组取原文(保持列名原始大小写,与@Column(name=...)一致)
-		String upper = createSql.toUpperCase();
+		String upper = createSql.toUpperCase(java.util.Locale.ROOT);
 		String engine = "OLAP";
 		String keyModel = "";
 		String[] orderBy = new String[0];
@@ -290,7 +437,7 @@ public class MySqlDialect extends JdbcDialect {
 	 * 属于部署相关配置,跨环境全量还原可能不兼容,仅保留表定义语义相关的属性
 	 */
 	private String[] extractProperties(String createSql) {
-		int idx = createSql.toUpperCase().lastIndexOf("PROPERTIES");
+		int idx = createSql.toUpperCase(java.util.Locale.ROOT).lastIndexOf("PROPERTIES");
 		if (idx < 0) {
 			return new String[0];
 		}
@@ -317,7 +464,9 @@ public class MySqlDialect extends JdbcDialect {
 					|| key.equals("light_schema_change") || key.equals("disable_auto_compaction")
 					|| key.equals("inverted_index_storage_format") || key.equals("enable_persistent_index")
 					|| key.equals("create_table_timeout") || key.equals("storage_page_size")
-					|| key.equals("disable_hotkey_warning") || key.equals("row_store_page_size")) {
+					|| key.equals("disable_hotkey_warning") || key.equals("row_store_page_size")
+					// Doris 4.x对MoW唯一键表回显的轻量删除运行时开关(真库4.1.3实测),同属环境默认
+					|| key.equals("enable_mow_light_delete")) {
 				continue;
 			}
 			props.add(key + "=" + m.group(2));
@@ -338,6 +487,31 @@ public class MySqlDialect extends JdbcDialect {
 		return result.toArray(new String[0]);
 	}
 
+	/**
+	 * 反引号包裹标识符:MySQL允许标识符内含反引号(以两个反引号转义),
+	 * 表名含反引号时直接拼接会破坏SHOW CREATE/SHOW PARTITIONS/desc语法,须先翻倍转义
+	 */
+	static String quoteIdentifier(String name) {
+		return "`" + name.replace("`", "``") + "`";
+	}
+
+	/**
+	 * 列名作为REGEXP模式时在SQL侧转义正则元字符:嵌套REPLACE逐字符前插反斜杠,
+	 * 反斜杠须最先转义(避免后续插入的转义符被二次处理);替换串用'\\'+字符形式
+	 * 保证MySQL字符串解析后保留反斜杠(如'\\('解析为\(而非被当作未知转义丢弃)
+	 */
+	static String regexpEscapedColumn() {
+		String expr = "COLUMN_NAME";
+		for (char ch : "\\.^$()[]{}*+?|".toCharArray()) {
+			if (ch == '\\') {
+				expr = "REPLACE(" + expr + ", '\\\\', '\\\\\\\\')";
+			} else {
+				expr = "REPLACE(" + expr + ", '" + ch + "', '\\\\" + ch + "')";
+			}
+		}
+		return expr;
+	}
+
 	@Override
 	public List<String> getPrimaryKeys(DbSession db, String tableName) throws SQLException {
 		try {
@@ -356,7 +530,7 @@ public class MySqlDialect extends JdbcDialect {
 			return new ArrayList<>();
 		}
 		try (Statement st = db.getConnection().createStatement();
-				ResultSet rs = st.executeQuery("desc `" + tableName + "`")) {
+				ResultSet rs = st.executeQuery("desc " + quoteIdentifier(tableName))) {
 			List<String> result = new ArrayList<>();
 			while (rs.next()) {
 				// DESC的KEY列是字符串:空/PRI/MUL/UNI,只有PRI是主键(历史getBoolean从未生效)
@@ -368,8 +542,13 @@ public class MySqlDialect extends JdbcDialect {
 			}
 			return result;
 		} catch (Exception e) {
-			logger.warning(Msg.get("提取表:","Extract table: ") + tableName + Msg.get(" 主键信息失败:"," failed to extract primary keys: ") + e.getMessage());
-			return new ArrayList<>();
+			// DESC兜底也失败说明不是"驱动不支持元数据"的正常降级:交给MetadataReader
+			// 判定为错误并令构建失败,不能继续静默产出缺@Id的实体
+			if (e instanceof SQLException) {
+				throw (SQLException) e;
+			}
+			throw new SQLException(Msg.get("提取表:", "Extract table: ") + tableName
+					+ Msg.get(" 主键信息失败:", " failed to extract primary keys: ") + e.getMessage(), e);
 		}
 	}
 }

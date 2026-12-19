@@ -18,9 +18,9 @@ import org.snakeyaml.engine.v2.api.LoadSettings;
 /**
  * YAML配置文件解析(基于snakeyaml-engine):对象层级key以"."拼接放入Map,如spring.datasource.url。
  * 只接受标量值(字符串/数字/布尔):数组整体跳过——本插件的属性仅用于${}标量替换,列表不是合法
- * 属性值。锚点/引用(&anchor / *alias)与多文档(---)由解析器在Compositor层正确展开;merge key
- * (<<)按"显式键优先、序列中靠前映射优先"的YAML语义合并。历史流式实现把alias取成锚名字符串、
- * merge key写成"<<"脏键,属静默脏值。
+ * 属性值。锚点/引用(&amp;anchor / *alias)与多文档(---)由解析器在Compositor层正确展开;merge key
+ * (&lt;&lt;)按"显式键优先、序列中靠前映射优先"的YAML语义合并。历史流式实现把alias取成锚名字符串、
+ * merge key写成"&lt;&lt;"脏键,属静默脏值。
  *
  * @author zhongxuchen
  */

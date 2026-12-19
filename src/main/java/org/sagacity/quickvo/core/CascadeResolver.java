@@ -3,6 +3,7 @@ package org.sagacity.quickvo.core;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Set;
 
 import org.sagacity.quickvo.model.CascadeModel;
 import org.sagacity.quickvo.model.QuickModel;
@@ -18,6 +19,26 @@ import org.sagacity.quickvo.utils.StringUtil;
 public class CascadeResolver {
 
 	/**
+	 * 按本任务实际匹配生成的表集合过滤被引用子表:@OneToMany会声明并import子表实体类,
+	 * 若子表不在本任务的include范围内,该实体类不会被本任务生成,产物会引用不存在的类而无法编译。
+	 * matchedTables为小写表名集合;null表示不过滤(保留历史行为)
+	 */
+	public static List<TableConstractModel> filterExportTablesByMatched(List<TableConstractModel> exportKeys,
+			Set<String> matchedTables) {
+		if (exportKeys == null || exportKeys.isEmpty() || matchedTables == null) {
+			return exportKeys;
+		}
+		List<TableConstractModel> result = new ArrayList<>();
+		for (TableConstractModel exportKey : exportKeys) {
+			String refTable = exportKey.getPkRefTableName();
+			if (refTable != null && matchedTables.contains(refTable.toLowerCase(java.util.Locale.ROOT))) {
+				result.add(exportKey);
+			}
+		}
+		return result;
+	}
+
+	/**
 	 * 处理主键被其它表作为外键关联(exported keys),合并同表多列外键并附加cascade配置
 	 */
 	public static void processExportTables(QuickVO quickVO, List<TableConstractModel> exportKeys,
@@ -28,6 +49,11 @@ public class CascadeResolver {
 		HashMap<String, TableConstractModel> subTablesMap = new HashMap<>();
 		String fieldPrefix = quickModel.getFieldRidPrefix();
 		for (TableConstractModel exportKey : exportKeys) {
+			// 个别驱动getExportedKeys返回空PKTABLE_NAME(include-external=true时不过滤):
+			// 无法构造OneToMany,跳过而非NPE中断任务
+			if (StringUtil.isBlank(exportKey.getPkRefTableName())) {
+				continue;
+			}
 			// 外键ON DELETE规则推导级联删除:JDBC DELETE_RULE(0=CASCADE,1=RESTRICT,2=SET NULL,
 			// 3=NO ACTION,4=SET DEFAULT)归一为模板通道的布尔语义(1=级联删除子表,0=不删除),
 			// 仅库端声明ON DELETE CASCADE时才生成delete=true,与库端约束意图一致;
@@ -51,13 +77,13 @@ public class CascadeResolver {
 				continue;
 			}
 			subTablesMap.put(refTable, exportKey);
-			String refJavaTable = StringUtil.toHumpStr(refTable, true, true);
+			String refJavaTable;
 			if (quickModel.isHasEntity()) {
 				refJavaTable = StringUtil.firstToUpperCase(StringUtil.replaceStr(quickModel.getEntityName(),
-						"#{subName}", StringUtil.subStart(refJavaTable, quickModel.getEntitySubstr())));
+						"#{subName}", StringUtil.subHumpStr(refTable, quickModel.getEntitySubstr())));
 			} else {
 				refJavaTable = StringUtil.firstToUpperCase(StringUtil.replaceStr(quickModel.getVoName(), "#{subName}",
-						StringUtil.subStart(refJavaTable, quickModel.getVoSubstr())));
+						StringUtil.subHumpStr(refTable, quickModel.getVoSubstr())));
 			}
 			exportKey.setPkRefTableJavaName(refJavaTable);
 			exportKey.setPkColName("\"" + exportKey.getPkColName() + "\"");
@@ -77,6 +103,8 @@ public class CascadeResolver {
 						Boolean configuredDelete = cascadeModel.getDelete();
 						if (configuredDelete != null) {
 							exportKey.setDeleteRule(configuredDelete ? 1 : 0);
+							// 显式delete=false须写回注解,否则下次重生成时与"未配置"无法区分
+							exportKey.setDeleteRuleExplicit(true);
 						}
 						exportKey.setUpdateSql(cascadeModel.getUpdateSql());
 						exportKey.setOrderBy(cascadeModel.getOrderBy());

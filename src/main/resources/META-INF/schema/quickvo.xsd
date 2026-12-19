@@ -27,7 +27,6 @@
 	3) file:       <property file="src/main/resources/application.properties"/>, batch import from external properties/yml
 		Built-in parameters: project.version/project.name (generated file header comment), include.schema (whether @Entity carries schema, default false),
 		field.support.linked.set (whether setter returns this, default false),
-		generate.selectFields.class (whether to generate SelectFields inner class),
 	include.partition (whether to emit @Partition/@PartitionKey annotations, default true; set false when the target sqltoy version lacks these annotations),
 	include.mpp-table (whether to emit @MppTable engine metadata for ClickHouse/Doris/StarRocks, default true; set false for old sqltoy versions),
 	max.scale.length (scale truncation limit for type matching), skip.primary.constraint (skip pk constraint name extraction, mainly for postgresql)
@@ -93,7 +92,7 @@
 	* oracle/DM (Dameng): schema=username (usually UPPERCASE, e.g. SYSTEM/SYSDBA), do not set catalog
 	* postgresql/openGauss/gaussdb/vastbase/kingbase: schema=schema name (usually lowercase, e.g. public), catalog normally not set
 	* sqlserver: catalog=database name, schema=schema name (default dbo)
-	* db2: schema=username (UPPERCASE), catalog=database name
+	* db2: schema=username (UPPERCASE), do not set catalog (the database name is in the URL; DB2 JDBC metadata returns no rows when catalog is passed)
 	* For single-user single-database setups neither schema nor catalog is needed; wrong values cause no tables matched or duplicate columns,
 	  and when no table matches, the log lists available catalogs/schemas of the current database to help troubleshooting
 						]]></xsd:documentation>
@@ -138,7 +137,8 @@
 								<xsd:annotation>
 									<xsd:documentation><![CDATA[
 		A single generation task. Skipped when active=false; the same table set can be generated in multiple tasks with different styles (e.g. one task for strict-layered entity+vo, another for a lombok version).
-		Note: include is a regex with "contains" semantics; ^XXX means prefix match, ^\w+$ means exact match
+		At least one of <entity>/<vo> is required: a task with neither fails config parsing, because it would match tables but generate no file.
+		Note: include is a regex with "contains" semantics; ^XXX means prefix match; ^\w+$ means exact match
 								]]></xsd:documentation>
 							</xsd:annotation>
 								<xsd:complexType>
@@ -313,7 +313,7 @@
 	1) database auto-increment column (identity/auto_increment/sequence default nextval) → identity strategy (database first);
 	2) single-column primary key derived from type and precision: character or numeric with precision >=19 uses snowflake (63-bit long, currently 19 decimal digits), >=22 uses default (22-digit),
 	   >=26 uses nanotime (26-digit nanos); below 19 digits the application assigns values;
-	3) composite primary keys are not auto-derived, configure assign or generator explicitly.
+	3) composite primary keys with multiple real primary-key columns are not auto-derived and no explicit primary-key strategy is emitted for them (fields keep @Id's default assign strategy); a single real PK plus assist partition-key columns is still treated as a single PK.
 	When strategy is configured without force=true, database auto-increment columns still take identity precedence
 						]]></xsd:documentation>
 					</xsd:annotation>

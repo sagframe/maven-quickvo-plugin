@@ -164,7 +164,7 @@ public class PrimaryKeyResolver {
 	 */
 	private static void upgradeNumericType(QuickColMeta quickColMeta, List<String> impList) {
 		String generator = quickColMeta.getGenerator() == null ? "" : quickColMeta.getGenerator();
-		String resultType = quickColMeta.getResultType() == null ? "" : quickColMeta.getResultType().toLowerCase();
+		String resultType = quickColMeta.getResultType() == null ? "" : quickColMeta.getResultType().toLowerCase(java.util.Locale.ROOT);
 		boolean upgrade = false;
 		// 雪花算法非法类型统一转BigInteger
 		if (generator.equals(PK_SNOWFLAKE_GENERATOR)

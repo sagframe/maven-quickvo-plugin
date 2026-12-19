@@ -61,9 +61,18 @@ public final class SchemaCatalogNormalizer {
 			// (DB2 12.1.5实测),库名已在连接URL中,故只保留schema(用户名)并纠正大小写
 			return new String[] { null, matchCase(sch, availableSchemas, false) };
 		}
-		default:
-			return new String[] { cat, sch };
+		case IOTDB: {
+			// IoTDB table model 的 JDBC getTables/getColumns/getPrimaryKeys 只有传 schema=数据库名
+			// 才正常工作(传null会抛NPE/AIOOBE);connection.getCatalog()返回"Apache IoTDB"不是库名。
+			// 故沿用Oracle式的单schema语义: catalog误配挪为schema,多余catalog清空。
+			if (sch == null && cat != null) {
+				sch = cat;
+			}
+			return new String[] { null, matchCase(sch, availableSchemas, false) };
 		}
+		default:
+		return new String[] { cat, sch };
+	}
 	}
 
 	/**
@@ -88,8 +97,9 @@ public final class SchemaCatalogNormalizer {
 			if (hit != null) {
 				return hit;
 			}
-			// 清单中不存在:保持原样,后续按"取不到表"的精准提示引导
-			return schema;
+			// 清单中不存在:清单可能被截断(探测上限50个),oracle系仍按惯例大写化,
+			// 否则>50用户的库上小写schema配置恒查空;其余保持原样由"取不到表"的精准提示引导
+			return upperByDefault ? schema.toUpperCase(Locale.ROOT) : schema;
 		}
 		// 无清单:oracle系按惯例大写化,其它保持
 		return upperByDefault ? schema.toUpperCase(Locale.ROOT) : schema;

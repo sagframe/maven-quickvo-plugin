@@ -114,6 +114,35 @@ public class TableProcessorIdentifierTest {
 		assertEquals(1, context.getErrors().size());
 	}
 
+	@Test
+	public void numericLeadingClassNameShouldBeReported() {
+		// 表名 2024_REPORT 派生类名 2024Report,直接写盘会得到无法编译的 public class 2024Report
+		QuickVoContext context = newContext();
+		assertFalse(TableProcessor.validateGeneratedType(context, "2024_REPORT", "entity", "2024Report",
+				"com.demo.entity"));
+		assertEquals(1, context.getErrors().size());
+		assertTrue(context.getErrors().get(0).contains("2024_REPORT"));
+		assertTrue(context.getErrors().get(0).contains("2024Report"));
+	}
+
+	@Test
+	public void hyphenClassNameAndIllegalPackageShouldBeReported() {
+		QuickVoContext context = newContext();
+		assertFalse(TableProcessor.validateGeneratedType(context, "A-B", "vo", "A-b", "com.demo."));
+		// 类名与包名各一条错误
+		assertEquals(2, context.getErrors().size());
+	}
+
+	@Test
+	public void legalGeneratedTypeShouldPass() {
+		QuickVoContext context = newContext();
+		assertTrue(TableProcessor.validateGeneratedType(context, "STAFF_INFO", "entity", "StaffInfo",
+				"com.demo.entity"));
+		// 中文类名/包名是合法Java标识符,不得误报(中文表名项目常见)
+		assertTrue(TableProcessor.validateGeneratedType(context, "中文表", "entity", "中文表", "com.demo.entity"));
+		assertFalse(context.hasErrors(), () -> String.join("\n", context.getErrors()));
+	}
+
 	private static String uncap(freemarker.template.Configuration cfg, String s) throws Exception {
 		StringWriter writer = new StringWriter();
 		new freemarker.template.Template("probe", "${s?uncap_first}", cfg).process(java.util.Map.of("s", s), writer);

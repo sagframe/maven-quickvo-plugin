@@ -57,6 +57,42 @@ public class TableProcessorPartitionTest {
 		assertEquals(1, TableProcessor.processPartitionAndPk(colList));
 	}
 
+	@Test
+	public void expressionFallbackShouldSkipKeywordsAndFunctionNames() {
+		// PG表达式"RANGE (ID)"中的RANGE、MySQL"TO_DAYS(CREATED)"中的TO_DAYS都不是列名
+		List<QuickColMeta> cols = new ArrayList<>();
+		for (String name : new String[] { "ID", "RANGE", "CREATED", "TO_DAYS" }) {
+			QuickColMeta col = new QuickColMeta();
+			col.setColName(name);
+			cols.add(col);
+		}
+		TableProcessor.markPartitionKeysByExpression("RANGE (ID)", cols);
+		assertTrue(cols.get(0).getPartitionKey());
+		assertFalse(cols.get(1).getPartitionKey());
+		cols.forEach(col -> col.setPartitionKey(false));
+		TableProcessor.markPartitionKeysByExpression("TO_DAYS(CREATED)", cols);
+		assertTrue(cols.get(2).getPartitionKey());
+		assertFalse(cols.get(3).getPartitionKey());
+	}
+
+	@Test
+	public void expressionFallbackBeforePkDerivationShouldMarkAssistPartition() {
+		// 方言元数据未回标分区列时,按表达式回标必须先于processPartitionAndPk执行:
+		// 分区列纳入复合主键时才会被标为辅助主键、真实主键数回落为1
+		List<QuickColMeta> cols = new ArrayList<>();
+		QuickColMeta id = new QuickColMeta();
+		id.setColName("TRADE_ID");
+		QuickColMeta date = new QuickColMeta();
+		date.setColName("TRADE_DATE");
+		cols.add(id);
+		cols.add(date);
+		TableProcessor.markPartitionKeysByExpression("RANGE (TRADE_DATE)", cols);
+		TableProcessor.setPk(cols, List.of("TRADE_ID", "TRADE_DATE"));
+		assertEquals(1, TableProcessor.processPartitionAndPk(cols));
+		assertTrue(date.isAssistPartition());
+		assertFalse(id.isAssistPartition());
+	}
+
 	private static List<QuickColMeta> processTradeCols(QuickVoContext context, List<String> impList) throws Exception {
 		return TableProcessor.processTableCols(context, new ConfigModel(), new QuickModel(), "QUICKVO_DEMO_TRADE",
 				tradeCols(), null, impList, DbType.MYSQL, "mysql", false, null);
@@ -78,5 +114,20 @@ public class TableProcessorPartitionTest {
 		cols.add(tradeId);
 		cols.add(tradeDate);
 		return cols;
+	}
+
+	@Test
+	public void partitionExpressionLiteralsMustNotMarkSameNamedColumns() {
+		// LIST分区VALUES IN ('ACTIVE')中的字符串字面量不是列名:
+		// 恰好存在同名列时不得误标partitionKey(若该列还是主键会被误剔@Id)
+		QuickColMeta status = new QuickColMeta();
+		status.setColName("STATUS");
+		QuickColMeta active = new QuickColMeta();
+		active.setColName("ACTIVE");
+		List<QuickColMeta> cols = List.of(status, active);
+		TableProcessor.markPartitionKeysByExpression(
+				"PARTITION BY LIST (STATUS) (PARTITION P1 VALUES IN ('ACTIVE'))", cols);
+		assertTrue(status.getPartitionKey());
+		assertFalse(active.getPartitionKey());
 	}
 }

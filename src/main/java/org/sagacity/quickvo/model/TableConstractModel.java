@@ -83,6 +83,13 @@ public class TableConstractModel implements Serializable {
 	private int deleteRule;
 
 	/**
+	 * deleteRule是否来自显式配置/旧注解手工调优(而非数据库外键推导)。
+	 * 显式delete=false时模板输出delete=false,保证后续重生成仍能识别该调优;
+	 * 仅靠外键推导出的0(false)不输出该属性,保持历史产物格式。
+	 */
+	private boolean deleteRuleExplicit = false;
+
+	/**
 	 * 级联删除
 	 */
 	private int cascade = 0;
@@ -224,6 +231,14 @@ public class TableConstractModel implements Serializable {
 		this.deleteRule = deleteRule;
 	}
 
+	public boolean isDeleteRuleExplicit() {
+		return deleteRuleExplicit;
+	}
+
+	public void setDeleteRuleExplicit(boolean deleteRuleExplicit) {
+		this.deleteRuleExplicit = deleteRuleExplicit;
+	}
+
 	/**
 	 * @return the pkRefTableName
 	 */
@@ -274,7 +289,7 @@ public class TableConstractModel implements Serializable {
 	}
 
 	/**
-	 * @param pkRefJavaColName the pkRefJavaColName to set
+	 * @param pkRefColJavaName the pkRefColJavaName to set
 	 */
 	public void setPkRefColJavaName(String pkRefColJavaName) {
 		this.pkRefColJavaName = pkRefColJavaName;

@@ -4,10 +4,12 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
 
@@ -54,12 +56,45 @@ public class JdbcDialect implements MetadataDialect {
 		try (ResultSet rs = db.meta().getTables(db.getCatalog(), db.getSchema(), null,
 				new String[] { "TABLE", "VIEW" })) {
 			List<TableMeta> tables = new ArrayList<>();
+			// 未配置schema时JDBC会把系统schema的对象一并返回,不能当业务表生成
+			boolean filterSystemSchemas = StringUtil.isBlank(db.getSchema());
+			// iotdb-jdbc在库内无表或schema不存在时返回null而非空结果集
+			if (rs == null) {
+				return tables;
+			}
 			while (rs.next()) {
+				if (filterSystemSchemas && isSystemSchema(db.getDbType(), rs.getString("TABLE_SCHEM"))) {
+					continue;
+				}
 				tables.add(toTableMeta(db, rs.getString("TABLE_NAME"), rs.getString("TABLE_TYPE"),
 						StringUtil.clearMistyChars(rs.getString("REMARKS"), " ")));
 			}
 			return tables;
 		}
+	}
+
+	/**
+	 * 数据库系统schema(未显式配置schema/catalog时JDBC会返回其中的系统视图/表,
+	 * 直接生成会产出 information_schema.* 等垃圾实体);显式配置schema的库不走此过滤。
+	 * db2/达梦的系统schema基本SYS开头(SYSCAT/SYSIBM/SYSIBMADM/SYSSTAT/SYSTOOLS/
+	 * SYSAUDITOR/SYSSSO/SYSGEO等,真库实测DB2未配schema时返回398个对象中332个、
+	 * 达梦305个中264个为系统对象),按前缀排除;DB2GSE为空间扩展schema。
+	 * 注意达梦的SYSDBA是默认用户的业务schema,须豁免;业务schema恰以SYS开头时
+	 * 显式配置schema即可绕过过滤
+	 */
+	static boolean isSystemSchema(DbType dbType, String schema) {
+		if (schema == null) {
+			return false;
+		}
+		String name = schema.toLowerCase(java.util.Locale.ROOT);
+		if (dbType == DbType.DB2) {
+			return name.startsWith("sys") || "db2gse".equals(name);
+		}
+		if (dbType == DbType.DM) {
+			return name.startsWith("sys") && !"sysdba".equals(name);
+		}
+		return "information_schema".equals(name) || "pg_catalog".equals(name) || "pg_toast".equals(name)
+				|| "sys".equals(name) || name.startsWith("pg_temp");
 	}
 
 	/**
@@ -74,8 +109,21 @@ public class JdbcDialect implements MetadataDialect {
 			throws SQLException {
 		Map<String, TableColumnMeta> extras = safeColumnExtras(db, tableName);
 		try (ResultSet rs = openColumns(db, tableName, toUpperCase)) {
-			return mergeColumnMeta(db, rs, extras, tableName);
+			List<TableColumnMeta> columns = mergeColumnMeta(db, rs, extras, tableName);
+			fillGeneratedExpressions(db, tableName, columns);
+			return columns;
 		}
+	}
+
+	/**
+	 * 生成列表达式回填:sqltoy的DDL生成以defaultValue通道承载生成表达式(还原GENERATED ALWAYS AS),
+	 * 部分驱动的COLUMN_DEF对生成列返回null(mysql的表达式在GENERATION_EXPRESSION列、hana在
+	 * GENERATED_ALWAYS_AS、mssql在sys.computed_columns.definition),生成列标记存在而表达式
+	 * 缺失时由此补齐;默认无操作,由方言按需覆写。回填在merge之后直接赋值,不经引号启发式
+	 * 与默认值剥壳(生成表达式中的括号/引号是表达式本体)
+	 */
+	protected void fillGeneratedExpressions(DbSession db, String tableName, List<TableColumnMeta> columns)
+			throws SQLException {
 	}
 
 	/**
@@ -139,8 +187,8 @@ public class JdbcDialect implements MetadataDialect {
 			return db.meta().getColumns(catalog, schema, tableName, "%");
 		}
 		if (toUpperCase) {
-			return db.meta().getColumns(catalog == null ? null : catalog.toUpperCase(),
-					schema == null ? null : schema.toUpperCase(), tableName, null);
+			return db.meta().getColumns(catalog == null ? null : catalog.toUpperCase(java.util.Locale.ROOT),
+					schema == null ? null : schema.toUpperCase(java.util.Locale.ROOT), tableName, null);
 		}
 		return db.meta().getColumns(catalog, schema, tableName, null);
 	}
@@ -152,7 +200,7 @@ public class JdbcDialect implements MetadataDialect {
 			Map<String, TableColumnMeta> extras, String tableName) throws SQLException {
 		List<TableColumnMeta> result = new ArrayList<>();
 		boolean clickhouse = db.getDbType() == DbType.CLICKHOUSE;
-		boolean oracle = db.getDbType() == DbType.ORACLE;
+		boolean oracle = db.getDbType().isOracleFamily();
 		boolean pgFamily = db.getDbType().isPgFamilyMetadata();
 		// 引号标识符启发式仅适用oracle/pg系(其默认值中的"col"是列引用);
 		// mysql系JSON表达式默认值含引号但并非生成列
@@ -167,7 +215,16 @@ public class JdbcDialect implements MetadataDialect {
 					+ Msg.get(" 扩展元数据为空,回退标准JDBC元数据(注释/默认值/分区键可能缺失),请检查schema/catalog配置!",
 							" column extras empty, falling back to standard JDBC metadata (comments/defaults/partition-keys may be missing); check schema/catalog config!"));
 		}
+		// getColumns的tableNamePattern是LIKE模式:表名中的'_'匹配任意单字符、'%'匹配任意串,
+		// 会串入兄弟表(如T_A命中TXA)的列。必须逐行按TABLE_NAME精确过滤,
+		// 否则会产出幽灵字段或重复字段(历史实现把该现象误判为schema/catalog问题)
+		int strayRows = 0;
 		while (rs.next()) {
+			String rowTable = rs.getString("TABLE_NAME");
+			if (rowTable != null && !tableName.equalsIgnoreCase(rowTable.trim())) {
+				strayRows++;
+				continue;
+			}
 			String colName = rs.getString("COLUMN_NAME");
 			TableColumnMeta colMeta;
 			if (!hasExtras) {
@@ -231,6 +288,11 @@ public class JdbcDialect implements MetadataDialect {
 			colMeta.setNullable(rs.getInt("NULLABLE") == 1);
 			result.add(colMeta);
 		}
+		if (strayRows > 0) {
+			// 表名模式命中的兄弟表行已过滤:仅在FINE级别留痕,避免正常库刷屏
+			logger.fine(Msg.get("表:", "Table: ") + tableName + Msg.get(" 忽略JDBC表名模式命中的其它表列行数:",
+					" ignored column rows matched by the JDBC table-name pattern from other tables: ") + strayRows);
+		}
 		return result;
 	}
 
@@ -253,7 +315,7 @@ public class JdbcDialect implements MetadataDialect {
 		TableMeta tableMeta = new TableMeta();
 		tableMeta.setTableName(tableName);
 		tableMeta.setSchema(db.getSchema());
-		tableMeta.setTableType(tableType != null && tableType.toLowerCase().contains("view") ? "VIEW" : "TABLE");
+		tableMeta.setTableType(tableType != null && tableType.toLowerCase(java.util.Locale.ROOT).contains("view") ? "VIEW" : "TABLE");
 		tableMeta.setTableRemark(remark);
 		return tableMeta;
 	}
@@ -262,6 +324,10 @@ public class JdbcDialect implements MetadataDialect {
 	public List<String> getPrimaryKeys(DbSession db, String tableName) throws SQLException {
 		try (ResultSet rs = db.meta().getPrimaryKeys(db.getCatalog(), db.getSchema(),
 				tableName)) {
+			// 部分驱动(如iotdb-jdbc)在无主键/库不存在时返回null而非空结果集
+			if (rs == null) {
+				return new ArrayList<>();
+			}
 			// LinkedHashSet去重同时保持主键列的约束内顺序
 			LinkedHashSet<String> pkList = new LinkedHashSet<>();
 			while (rs.next()) {
@@ -275,7 +341,7 @@ public class JdbcDialect implements MetadataDialect {
 	public String getPkConstraint(DbSession db, String tableName) throws SQLException {
 		try (ResultSet rs = db.meta().getPrimaryKeys(db.getCatalog(), db.getSchema(),
 				tableName)) {
-			return rs.next() ? rs.getString("PK_NAME") : null;
+			return rs != null && rs.next() ? rs.getString("PK_NAME") : null;
 		}
 	}
 
@@ -283,55 +349,100 @@ public class JdbcDialect implements MetadataDialect {
 	public List<IndexModel> getIndexInfo(DbSession db, String tableName, String pkName) throws SQLException {
 		List<IndexModel> result = new ArrayList<>();
 		LinkedHashSet<String> indexNames = new LinkedHashSet<>();
-		collectIndexes(db, tableName, pkName, true, result, indexNames);
-		collectIndexes(db, tableName, pkName, false, result, indexNames);
+		// 表达式索引/无列名索引跨unique与非unique两轮只告警一次
+		Set<String> skippedIndexes = new HashSet<>();
+		collectIndexes(db, tableName, pkName, true, result, indexNames, skippedIndexes);
+		collectIndexes(db, tableName, pkName, false, result, indexNames, skippedIndexes);
 		return result;
 	}
 
-		private void collectIndexes(DbSession db, String tableName, String pkName, boolean unique, List<IndexModel> result,
-				LinkedHashSet<String> indexNames) throws SQLException {
-		try (ResultSet rs = db.meta().getIndexInfo(db.getCatalog(), db.getSchema(),
-				tableName, unique, false)) {
+	/**
+	 * 可安全写入@Index的列名:普通标识符(支持中文等Unicode字母;括号/空白/逗号等视为表达式索引)。
+	 * Oracle的DESC索引列内部为系统隐藏列(SYS_NCxxxx$,真库实测EMP_NAME DESC变SYS_NC00007$),
+	 * 通过标识符校验会输出引用不存在列,按系统生成列与表达式索引同通道整条跳过并告警
+	 */
+	static boolean isIndexableColumnName(String columnName) {
+		return columnName != null && columnName.matches("[\\p{L}\\p{N}_$#]+")
+				&& !columnName.toUpperCase(java.util.Locale.ROOT).startsWith("SYS_NC");
+	}
+
+	private void collectIndexes(DbSession db, String tableName, String pkName, boolean unique, List<IndexModel> result,
+			LinkedHashSet<String> indexNames, Set<String> skippedIndexes) throws SQLException {
+		try (ResultSet rs = db.meta().getIndexInfo(db.getCatalog(), db.getSchema(), tableName, unique, false)) {
+			// 部分驱动在无索引/库不存在时返回null而非空结果集
+			if (rs == null) {
+				return;
+			}
 			Map<String, IndexModel> indexMap = new LinkedHashMap<>();
-				while (rs.next()) {
-					String indexName = rs.getString("INDEX_NAME");
-					if ((indexName == null || indexName.equalsIgnoreCase("PRIMARY"))
-							|| (pkName != null && indexName.equalsIgnoreCase(pkName))) {
-						continue;
-					}
-					// 表统计行(TYPE=tableIndexStatistic,COLUMN_NAME为null)不参与索引构建
-					if (rs.getShort("TYPE") == java.sql.DatabaseMetaData.tableIndexStatistic) {
-						continue;
-					}
-					// 过滤数据库系统自动生成的索引名:DM的index\d+、Oracle的SYS_、H2的primary_key_N、
-					// SQLite的sqlite_autoindex_(PK/UNIQUE约束的隐式索引,重建表时由PRIMARY KEY子句自动产生,
-					// 且sqlite_autoindex_为SQLite保留前缀,显式CREATE INDEX会报SQLITE_ERROR)
-					if (indexName.matches("(?i)index\\d+") || indexName.toUpperCase().startsWith("SYS_")
-							|| indexName.toLowerCase().startsWith("primary_key_")
-							|| indexName.toLowerCase().startsWith("sqlite_autoindex_")) {
-						continue;
-					}
-					String columnName = rs.getString("COLUMN_NAME");
-					String sortType = rs.getString("ASC_OR_DESC");
-					sortType = sortType == null ? "" : ("A".equalsIgnoreCase(sortType) ? "ASC" : "DESC");
-					IndexModel indexModel = indexMap.get(indexName);
-					if (indexModel == null) {
-						// indexNames仅用于跨unique/非unique两轮去重:本轮内同名索引的后续列行走下方追加分支,
-						// 若在此处按名字continue,组合索引的第2..N列会被误杀(历史缺陷:多列追加分支成死代码)
-						if (indexNames.contains(indexName)) {
-							continue;
+			while (rs.next()) {
+				String indexName = rs.getString("INDEX_NAME");
+				if ((indexName == null || indexName.equalsIgnoreCase("PRIMARY"))
+						|| (pkName != null && indexName.equalsIgnoreCase(pkName))) {
+					continue;
+				}
+				// 表统计行(TYPE=tableIndexStatistic,COLUMN_NAME为null)不参与索引构建
+				if (rs.getShort("TYPE") == java.sql.DatabaseMetaData.tableIndexStatistic) {
+					continue;
+				}
+				// 过滤数据库系统自动生成的索引名:DM的index\d+、Oracle的SYS_、H2的primary_key_N、
+				// SQLite的sqlite_autoindex_(PK/UNIQUE约束的隐式索引,重建表时由PRIMARY KEY子句自动产生,
+				// 且sqlite_autoindex_为SQLite保留前缀,显式CREATE INDEX会报SQLITE_ERROR)
+				if (indexName.matches("(?i)index\\d+")
+						|| indexName.toUpperCase(java.util.Locale.ROOT).startsWith("SYS_")
+						|| indexName.toLowerCase(java.util.Locale.ROOT).startsWith("primary_key_")
+						|| indexName.toLowerCase(java.util.Locale.ROOT).startsWith("sqlite_autoindex_")) {
+					continue;
+				}
+				String columnName = rs.getString("COLUMN_NAME");
+				// 表达式索引:SQLite返回null、PG返回"lower(name)"等表达式文本,无法作为@Index列名;
+				// 原样写入会NPE(columnsAry)或生成非法列引用,整条索引跳过并告警
+				if (!isIndexableColumnName(columnName)) {
+					if (skippedIndexes.add(indexName)) {
+						IndexModel existing = indexMap.remove(indexName);
+						if (existing == null) {
+							// 跨unique/非unique两轮:模型可能已在前一轮加入result,按名字找回并移除
+							for (IndexModel model : result) {
+								if (indexName.equalsIgnoreCase(model.getIndexName())) {
+									existing = model;
+									break;
+								}
+							}
 						}
-						indexModel = new IndexModel();
-						indexModel.setIndexName(indexName);
-						indexModel.setSortTypes(new String[] { sortType });
-						indexModel.setColumns(new String[] { columnName });
-						// 唯一性以NON_UNIQUE列为准,而非getIndexInfo的unique入参:部分驱动(如sqlite-jdbc)
-						// 忽略unique过滤参数,对非唯一索引也在unique=true调用中返回,若以入参判定会把普通索引误标为唯一
-						indexModel.setIsUnique(!rs.getBoolean("NON_UNIQUE"));
-						indexModel.setTableName(tableName);
-						result.add(indexModel);
-						indexNames.add(indexName);
-					} else {
+						if (existing != null) {
+							result.remove(existing);
+						}
+						logger.warning(Msg.get("表:", "Table: ") + tableName + Msg.get(" 索引:", " index: ")
+								+ indexName + Msg.get(" 的列为表达式或无列名(COLUMN_NAME=",
+										" has an expression column or null column name (COLUMN_NAME=")
+								+ columnName + Msg.get("),已跳过该索引!", "); index skipped!"));
+					}
+					continue;
+				}
+				// 该索引已因表达式列被整体作废:复合索引的表达式列在前时,后续普通列
+				// 不得走新建/追加分支重建出残缺索引(与上方告警"整条跳过"语义一致)
+				if (skippedIndexes.contains(indexName)) {
+					continue;
+				}
+				String sortType = rs.getString("ASC_OR_DESC");
+				sortType = sortType == null ? "" : ("A".equalsIgnoreCase(sortType) ? "ASC" : "DESC");
+				IndexModel indexModel = indexMap.get(indexName);
+				if (indexModel == null) {
+					// indexNames仅用于跨unique/非unique两轮去重:本轮内同名索引的后续列行走下方追加分支,
+					// 若在此处按名字continue,组合索引的第2..N列会被误杀(历史缺陷:多列追加分支成死代码)
+					if (indexNames.contains(indexName)) {
+						continue;
+					}
+					indexModel = new IndexModel();
+					indexModel.setIndexName(indexName);
+					indexModel.setSortTypes(new String[] { sortType });
+					indexModel.setColumns(new String[] { columnName });
+					// 唯一性以NON_UNIQUE列为准,而非getIndexInfo的unique入参:部分驱动(如sqlite-jdbc)
+					// 忽略unique过滤参数,对非唯一索引也在unique=true调用中返回,若以入参判定会把普通索引误标为唯一
+					indexModel.setIsUnique(!rs.getBoolean("NON_UNIQUE"));
+					indexModel.setTableName(tableName);
+					result.add(indexModel);
+					indexNames.add(indexName);
+				} else {
 					List<String> columns = new ArrayList<>(List.of(indexModel.getColumns()));
 					columns.add(columnName);
 					List<String> sortTypes = new ArrayList<>(List.of(indexModel.getSortTypes()));
@@ -341,8 +452,12 @@ public class JdbcDialect implements MetadataDialect {
 				}
 				indexMap.put(indexName, indexModel);
 			}
+		} catch (SQLException e) {
+			// 不再静默吞掉:交由MetadataReader区分"驱动不支持"(告警)与真实失败(记错误令构建失败)
+			throw e;
 		} catch (Exception e) {
-			logger.warning(Msg.get("提取表:","Extract table: ") + tableName + Msg.get(" 索引信息失败:"," failed to extract index info: ") + e.getMessage());
+			throw new SQLException(Msg.get("提取表:", "Extract table: ") + tableName
+					+ Msg.get(" 索引信息失败:", " failed to extract index info: ") + e.getMessage(), e);
 		}
 	}
 
@@ -386,30 +501,149 @@ public class JdbcDialect implements MetadataDialect {
 	}
 
 	/**
-	 * 处理sqlserver default值为((value))以及postgresql的::type强转尾巴
+	 * 去掉末尾的::type强转,但跳过单/双引号字面量内部出现的::。
+	 * 仅当最后一个引号之外的::起到字符串末尾且匹配类型形态时才剥除。
+	 */
+	private static String stripPgCastOutsideQuotes(String value) {
+		int lastCast = -1;
+		char quote = 0;
+		for (int i = 0; i < value.length(); i++) {
+			char c = value.charAt(i);
+			if (quote != 0) {
+				if (c == quote) {
+					if (i + 1 < value.length() && value.charAt(i + 1) == quote) {
+						i++;
+					} else {
+						quote = 0;
+					}
+				}
+			} else if (c == '\'' || c == '"') {
+				quote = c;
+			} else if (c == ':' && i + 1 < value.length() && value.charAt(i + 1) == ':') {
+				lastCast = i;
+			}
+		}
+		if (lastCast < 0) {
+			return value;
+		}
+		String suffix = value.substring(lastCast);
+		if (!PG_CAST_PATTERN.matcher(suffix).matches()) {
+			return value;
+		}
+		return value.substring(0, lastCast).trim();
+	}
+
+	/** 是否为一个完整的单/双引号字面量(内部成对引号转义允许) */
+	private static boolean isQuotedLiteral(String value) {
+		if (value.length() < 2) {
+			return false;
+		}
+		char quote = value.charAt(0);
+		if ((quote != '\'' && quote != '"') || value.charAt(value.length() - 1) != quote) {
+			return false;
+		}
+		for (int i = 1; i < value.length() - 1; i++) {
+			if (value.charAt(i) == quote) {
+				if (i + 1 < value.length() - 1 && value.charAt(i + 1) == quote) {
+					i++;
+				} else {
+					return false;
+				}
+			}
+		}
+		return true;
+	}
+
+	/**
+	 * 处理sqlserver default值为((value))以及postgresql的::type强转尾巴。
+	 * 按"字符集引导符→类型强转→剥一层括号/引号"迭代到不动点:默认值可能是嵌套形态
+	 * (如(('x'))、(_utf8mb4'{"a":1}')),历史实现只剥一层且引导符剥离在括号剥离之前,
+	 * 导致括号内的引导符/引号残留,defaultValue输出无法直接使用的SQL片段
 	 */
 	protected static String clearDefaultValue(String defaultValue) {
 		if (defaultValue == null) {
 			return null;
 		}
-		if (defaultValue.trim().isEmpty()) {
+		String result = defaultValue.trim();
+		if (result.isEmpty()) {
 			return "";
 		}
-		String result = defaultValue.trim();
-		// mysql8表达式默认值带字符集引导符:(_utf8mb4'{"a":1}') -> 剥掉_utf8mb4保留字面量
-		result = result.replaceFirst("(?i)^_[A-Za-z0-9]+(?=['\"])", "");
-		if (result.toUpperCase().startsWith("NULL::") && StringUtil.matches(result, PG_CAST_PATTERN)) {
-			return null;
-		}
-		result = PG_CAST_PATTERN.matcher(result).replaceAll("").trim();
-		String[][] wrappers = { { "((", "))" }, { "(", ")" }, { "'", "'" }, { "\"", "\"" } };
-		for (String[] wrap : wrappers) {
-			if (result.startsWith(wrap[0]) && result.endsWith(wrap[1])) {
-				result = result.substring(wrap[0].length(), result.length() - wrap[1].length()).trim();
+		String[][] wrappers = { { "(", ")" }, { "'", "'" }, { "\"", "\"" } };
+		for (int round = 0; round < 8; round++) {
+			String before = result;
+			// mysql8表达式默认值带字符集引导符:(_utf8mb4'{"a":1}') -> 剥掉_utf8mb4保留字面量
+			result = result.replaceFirst("(?i)^_[A-Za-z0-9]+(?=['\"])", "");
+			// postgresql的 NULL::type 语义即无默认值(先判再剥类型尾巴,避免剥完只剩NULL)
+			if (result.toUpperCase(java.util.Locale.ROOT).startsWith("NULL::")
+					&& StringUtil.matches(result, PG_CAST_PATTERN)) {
+				return null;
+			}
+			// postgresql 去除::text、::double precision、::char(10)、::numeric(10,2)结尾内容;
+			// 只剥引号字面量之外的强转,字符串内容里的::不得被当作类型尾巴截断
+			result = stripPgCastOutsideQuotes(result);
+			for (String[] wrap : wrappers) {
+				if (result.startsWith(wrap[0]) && result.endsWith(wrap[1])
+						&& result.length() > wrap[0].length() + wrap[1].length() - 1) {
+					boolean quoteWrap = "'".equals(wrap[0]) || "\"".equals(wrap[0]);
+					// 形如'a'||'b'的表达式不能被当作单个字面量剥掉外层引号;
+					// 字面量剥壳后立即返回,避免内容中的::被后续轮次误当类型强转
+					if (quoteWrap && !isQuotedLiteral(result)) {
+						break;
+					}
+					// 仅当首尾括号真正配对包住整个表达式时才剥一层:((1)+(2))→(1)+(2);
+					// 对(1)+(2)这类首尾括号并不配对的表达式不得剥成 1)+(2
+					if (!quoteWrap && !isWrappedInParentheses(result)) {
+						break;
+					}
+					result = result.substring(wrap[0].length(), result.length() - wrap[1].length()).trim();
+					if (quoteWrap) {
+						return result;
+					}
+					break;
+				}
+			}
+			if (result.equals(before)) {
 				break;
 			}
 		}
-		// postgresql 去除::text、::double precision、::char(10)、::numeric(10,2)结尾内容
-		return PG_CAST_PATTERN.matcher(result).replaceAll("").trim();
+		return result;
+	}
+
+	/**
+	 * 判断首尾括号是否配对包住整个表达式(忽略字符串/引号标识符内的括号与反斜杠转义)。
+	 * 例:((1)+(2))是的,(1)+(2)不是(首'('在中间已闭合)。
+	 */
+	private static boolean isWrappedInParentheses(String text) {
+		if (text.length() < 2 || text.charAt(0) != '(' || text.charAt(text.length() - 1) != ')') {
+			return false;
+		}
+		int depth = 0;
+		char quote = 0;
+		for (int i = 0; i < text.length(); i++) {
+			char c = text.charAt(i);
+			if (quote != 0) {
+				if (c == '\\' && i + 1 < text.length()) {
+					i++;
+				} else if (c == quote) {
+					if (i + 1 < text.length() && text.charAt(i + 1) == quote) {
+						i++;
+					} else {
+						quote = 0;
+					}
+				}
+				continue;
+			}
+			if (c == '\'' || c == '"') {
+				quote = c;
+			} else if (c == '(') {
+				depth++;
+			} else if (c == ')') {
+				depth--;
+				if (depth < 0 || (depth == 0 && i < text.length() - 1)) {
+					return false;
+				}
+			}
+		}
+		return depth == 0;
 	}
 }

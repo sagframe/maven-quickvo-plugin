@@ -138,7 +138,7 @@ public class ${quickVO.entityName} implements Serializable {
 	</#if>
 	<#if (column.businessIdConfig?exists)>
 	<#assign businessId=column.businessIdConfig/>
-	@BusinessId(generator="${businessId.generator}"<#if (businessId.signature?exists)>,signature="${businessId.signature}"</#if><#if (businessId.relatedColumns?exists)>,relatedColumns={<#list businessId.relatedColumns as relatedCol><#if (relatedCol_index>0)>,</#if>"${relatedCol}"</#list>}</#if><#if (businessId.length?exists)>,length=${businessId.length}</#if><#if (businessId.sequenceSize?exists)>,sequenceSize=${businessId.sequenceSize}</#if><#if (businessId.start?exists && businessId.start>1)>,start=${businessId.start}L</#if>)
+	@BusinessId(generator="${businessId.generator}"<#if (businessId.signature?exists)>,signature="${businessId.signature}"</#if><#if (businessId.relatedColumns?exists)>,relatedColumns={<#list businessId.relatedColumns as relatedCol><#if (relatedCol_index>0)>,</#if>"${relatedCol}"</#list>}</#if><#if (businessId.length?exists)>,length=${businessId.length?c}</#if><#if (businessId.sequenceSize?exists)>,sequenceSize=${businessId.sequenceSize?c}</#if><#if (businessId.start?exists && businessId.start>1)>,start=${businessId.start?c}L</#if>)
 	</#if>
 	<#if (column.partitionKey==true && quickVO.includePartitionKey)>
 	@PartitionKey
@@ -163,7 +163,7 @@ public class ${quickVO.entityName} implements Serializable {
 	/**
 <#if isZh>	 * 主键关联子表信息<#else>	 * Child tables referencing this table's primary key</#if>
 	 */
-	@OneToMany(fields={${exportTable.pkColJavaName}},mappedFields={${exportTable.pkRefColJavaName}}<#if (exportTable.load?exists)>,load="${exportTable.load}"</#if><#if (exportTable.updateSql?exists)>,update="${exportTable.updateSql}"</#if><#if (exportTable.deleteRule==1)>,delete=true</#if><#if (exportTable.orderBy?exists)>,orderBy="${exportTable.orderBy}"</#if><#if (exportTable.notNullField?exists && exportTable.notNullField!="")>,notNullField="${exportTable.notNullField}"</#if>)
+	@OneToMany(fields={${exportTable.pkColJavaName}},mappedFields={${exportTable.pkRefColJavaName}}<#if (exportTable.load?exists)>,load="${exportTable.load}"</#if><#if (exportTable.updateSql?exists)>,update="${exportTable.updateSql}"</#if><#if (exportTable.deleteRule==1)>,delete=true<#elseif (exportTable.deleteRuleExplicit)>,delete=false</#if><#if (exportTable.orderBy?exists)>,orderBy="${exportTable.orderBy}"</#if><#if (exportTable.notNullField?exists && exportTable.notNullField!="")>,notNullField="${exportTable.notNullField}"</#if>)
 	private List<${exportTable.pkRefTableJavaName?cap_first}> ${exportTable.pkRefTableJavaName?uncap_first}<#if exportTable.pkRefTableJavaName?ends_with("s")>e</#if>s=new ArrayList<${exportTable.pkRefTableJavaName?cap_first}>();
 
 </#list>

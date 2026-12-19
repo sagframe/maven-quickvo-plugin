@@ -90,5 +90,7 @@ public class PostgresTypeMappings {
 			{ "UUID", "VARCHAR" }, { "TSVECTOR", "VARCHAR" }, { "OID", "OTHER" }, { "INTERVAL", "OTHER" }, { "INET", "OTHER" },
 			{ "CIDR", "OTHER" }, { "MACADDR", "OTHER" }, { "NAME", "VARCHAR" }, { "XID", "OTHER" }, { "JSON", "JSON" }, { "JSONB", "JSONB" },
 			// 向量类型统一转JdbcTypes.VECTOR(floatvector为gaussdb企业版向量类型名)
-			{ "VECTOR", "VECTOR" }, { "FLOATVECTOR", "VECTOR" } };
+			{ "VECTOR", "VECTOR" }, { "FLOATVECTOR", "VECTOR" },
+			// 标准SQL长类型名(H2等驱动上报,与DefaultTypeMappings保持一致)
+			{ "DOUBLE PRECISION", "DOUBLE" }, { "BINARY LARGE OBJECT", "BLOB" }, { "CHARACTER LARGE OBJECT", "CLOB" } };
 }

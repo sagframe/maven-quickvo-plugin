@@ -23,6 +23,24 @@ public class TypeMappingResolverTest {
 		assertEquals("BIGINT", TypeMappingResolver.normalizeNativeType("BIGINT"));
 		assertEquals("NUMBER", TypeMappingResolver.normalizeNativeType("NUMBER IDENTITY"));
 		assertEquals("VARCHAR", TypeMappingResolver.normalizeNativeType("com.mysql.VARCHAR"));
+		// 驱动对未知类型可能返回null TYPE_NAME:按空类型兜底,不得NPE中断整表生成
+		assertEquals("", TypeMappingResolver.normalizeNativeType(null));
+	}
+
+	@Test
+	public void genericJavaTypeShouldRenderUsableResultAndImportTypes() {
+		// 全限定泛型:字段类型保留泛型参数并缩短包名,import只取原始类型
+		assertEquals("List<String>", TypeMappingResolver.toResultType("java.util.List<java.lang.String>"));
+		assertEquals("Map<String,Object>",
+				TypeMappingResolver.toResultType("java.util.Map<java.lang.String,java.lang.Object>"));
+		assertEquals("List<Float>", TypeMappingResolver.toResultType("List<Float>"));
+		assertEquals("java.util.List", TypeMappingResolver.toImportType("java.util.List<java.lang.String>"));
+		assertEquals("java.util.List", TypeMappingResolver.toImportType("java.util.List<Float>"));
+		// 非泛型/数组保持历史行为
+		assertEquals("BigDecimal[]", TypeMappingResolver.toResultType("java.math.BigDecimal[]"));
+		assertEquals("java.math.BigDecimal", TypeMappingResolver.toImportType("java.math.BigDecimal[]"));
+		assertEquals("float", TypeMappingResolver.toImportType("float[]"));
+		assertEquals("String", TypeMappingResolver.toResultType("String"));
 	}
 
 	@Test
@@ -77,6 +95,13 @@ public class TypeMappingResolverTest {
 	}
 
 	@Test
+	public void isKnownJdbcTypeShouldAcceptIntAlias() {
+		// 模板把INT特判渲染为JdbcTypes.INTEGER:自定义jdbc-type="INT"合法,不得被兜底成Types.OTHER
+		assertTrue(TypeMappingResolver.isKnownJdbcType("INT"));
+		assertTrue(TypeMappingResolver.isKnownJdbcType("int"));
+	}
+
+	@Test
 	public void customMappingShouldMatchPrecisionAndScale() {
 		List<ColumnTypeMapping> mappings = new ArrayList<>();
 		ColumnTypeMapping integerRange = new ColumnTypeMapping();
@@ -105,6 +130,14 @@ public class TypeMappingResolverTest {
 		assertEquals(tableField, TypeMappingResolver.matchCustomMapping(mappings,
 				"sqltoy_jsontype_showcae.staff_set", "json", 0, 0, -1));
 		assertNull(TypeMappingResolver.matchCustomMapping(mappings, "other.table.col", "json", 0, 0, -1));
+	}
+
+	@Test
+	public void normalizeNativeTypeShouldStripUnsignedBeforePackagePrefix() {
+		// 包名截取须基于已剔UNSIGNED的结果:历史实现用原始typeName重切,UNSIGNED残留导致映射失配
+		assertEquals("INT", TypeMappingResolver.normalizeNativeType("demo.INT UNSIGNED"));
+		assertEquals("INT", TypeMappingResolver.normalizeNativeType("INT UNSIGNED"));
+		assertEquals("BIGINT", TypeMappingResolver.normalizeNativeType("demo.BIGINT identity"));
 	}
 
 }

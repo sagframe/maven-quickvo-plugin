@@ -98,8 +98,6 @@ public class QuickVoRunner {
 		renderer.loadBuiltinTemplates();
 		// 支持链式set(field.support.linked.set)
 		boolean isLinkSet = context.getProperties().boolValue("field.support.linked.set", false);
-		// 产生SelectField内部类(generate.selectFields.class)
-		boolean generateFieldsClass = context.getProperties().boolValue("generate.selectFields.class", false);
 		// 空任务(include未匹配到任何表)默认按失败处理:零产物却构建成功是最难发现的配置错误
 		boolean failOnEmpty = context.getProperties().boolValue("fail-on-empty", true);
 		DataSourceRegistry registry = parseResult.dataSources();
@@ -131,8 +129,7 @@ public class QuickVoRunner {
 			}
 			context.getLogger().info(taskHeader(i, totalTasks, quickModel));
 			try (DbSession session = sessionOpt.get()) {
-				int matched = createTask(configModel, quickModel, session, renderer, writer, isLinkSet,
-						generateFieldsClass);
+				int matched = createTask(configModel, quickModel, session, renderer, writer, isLinkSet);
 				tableCount += matched;
 				if (matched == 0) {
 					// createTask的唯一0返回路径即"未匹配到任何表":零产物必须可见,不能以BUILD SUCCESS收场
@@ -230,7 +227,7 @@ public class QuickVoRunner {
 	 * 执行单个任务:提取匹配表→逐表加工生成
 	 */
 	private int createTask(ConfigModel configModel, QuickModel quickModel, DbSession session,
-			TemplateRenderer renderer, ClassFileWriter writer, boolean supportLinkSet, boolean selectFields)
+			TemplateRenderer renderer, ClassFileWriter writer, boolean supportLinkSet)
 			throws Exception {
 		String[] includes = null;
 		if (quickModel.getIncludeTables() != null) {
@@ -242,7 +239,7 @@ public class QuickVoRunner {
 			excludes = new String[] { quickModel.getExcludeTables().startsWith("(?i)") ? quickModel.getExcludeTables()
 					: "(?i)".concat(quickModel.getExcludeTables()) };
 		}
-		MetadataReader dbReader = new MetadataReader(session, context.getLogger());
+		MetadataReader dbReader = new MetadataReader(session, context.getLogger(), context::addError);
 		DbType dbType = dbReader.getDbType();
 		String dialect = dbReader.getDBDialect();
 		List<TableMeta> tables = dbReader.getTableAndView(includes, excludes);
@@ -255,6 +252,15 @@ public class QuickVoRunner {
 				+ Msg.get(" 张表或视图(数据库:", " tables/views (database: ") + dbType + ")");
 		boolean skipPkConstraint = context.getProperties().skipPkConstraint();
 		boolean includeSchema = context.getProperties().includeSchema();
+		// 默认只对本任务include范围内的子表生成@OneToMany:子表不在本任务时会引用/import
+		// 本任务不会生成的实体类,产物无法编译;跨模块/跨任务共享实体时显式配置true保留历史行为
+		boolean includeExternalCascade = context.getProperties().boolValue("one-to-many.include-external", false);
+		Set<String> matchedTables = new HashSet<>();
+		for (TableMeta tableMeta : tables) {
+			if (tableMeta.getTableName() != null) {
+				matchedTables.add(tableMeta.getTableName().toLowerCase(java.util.Locale.ROOT));
+			}
+		}
 		boolean hasApiDoc = quickModel.getApiDoc().equalsIgnoreCase("custom");
 		// 目标目录
 		String voPackageDir = "";
@@ -264,7 +270,7 @@ public class QuickVoRunner {
 					+ StringUtil.replaceAllStr(quickModel.getVoPackage(), ".", File.separator);
 			if (quickModel.isHasAbstractVO()) {
 				FileUtil.createFolder(
-						FileUtil.formatPath(voPackageDir + File.separator + configModel.getAbstractPath()));
+						FileUtil.formatPath(voPackageDir + File.separator + configModel.getAbstractPathDir()));
 			} else {
 				FileUtil.createFolder(FileUtil.formatPath(voPackageDir));
 			}
@@ -274,7 +280,7 @@ public class QuickVoRunner {
 					+ StringUtil.replaceAllStr(quickModel.getEntityPackage(), ".", File.separator);
 			// 创建abstract entity包文件
 			if (quickModel.isHasAbstractEntity()) {
-				FileUtil.createFolder(FileUtil.formatPath(entityDir + File.separator + configModel.getAbstractPath()));
+				FileUtil.createFolder(FileUtil.formatPath(entityDir + File.separator + configModel.getAbstractPathDir()));
 			} else {
 				FileUtil.createFolder(FileUtil.formatPath(entityDir));
 			}
@@ -283,8 +289,8 @@ public class QuickVoRunner {
 		boolean toUpperCase = false;
 		for (TableMeta tableMeta : tables) {
 			toUpperCase = processTable(configModel, quickModel, dbReader, renderer, writer, dbType, dialect, tableMeta,
-					voPackageDir, entityDir, supportLinkSet, selectFields, skipPkConstraint, includeSchema, hasApiDoc,
-					toUpperCase);
+					voPackageDir, entityDir, supportLinkSet, skipPkConstraint, includeSchema, hasApiDoc,
+					toUpperCase, matchedTables, includeExternalCascade);
 		}
 		return tables.size();
 	}
@@ -294,9 +300,12 @@ public class QuickVoRunner {
 	 */
 	private boolean processTable(ConfigModel configModel, QuickModel quickModel, MetadataReader dbReader,
 			TemplateRenderer renderer, ClassFileWriter writer, DbType dbType, String dialect, TableMeta tableMeta,
-			String voPackageDir, String entityDir, boolean supportLinkSet, boolean selectFields,
-			boolean skipPkConstraint, boolean includeSchema, boolean hasApiDoc, boolean toUpperCase) throws Exception {
+			String voPackageDir, String entityDir, boolean supportLinkSet,
+			boolean skipPkConstraint, boolean includeSchema, boolean hasApiDoc, boolean toUpperCase,
+			Set<String> matchedTables, boolean includeExternalCascade) throws Exception {
 		String tableName = tableMeta.getTableName();
+		// 记录进入本表前的错误基线:元数据提取或列校验为本表新增错误时,不得再写盘覆盖既有产物
+		int errorsBeforeTable = context.getErrors().size();
 		// 新增DDL类注解开关(默认true):老版本sqltoy无@Partition/@PartitionKey/@MppTable注解,
 		// 生成物引用不存在的注解会编译失败,老版本用户显式配置false关闭
 		boolean includePartition = context.getProperties().boolValue("include.partition", true);
@@ -306,13 +315,11 @@ public class QuickVoRunner {
 		// 字段级@PartitionKey的渲染开关(类级@Partition提取由下方if门控);
 		// partitionKey标记本身不随开关清除,主键策略推导(processPartitionAndPk)不受影响
 		quickVO.setIncludePartitionKey(includePartition);
-		quickVO.setSelectFields(selectFields);
 		quickVO.setVoExtends(quickModel.getVoExtends());
 		quickVO.setEntityExtends(quickModel.getEntityExtends());
 		// 匹配表主键产生策略，主键策略通过配置文件进行附加定义
 		PrimaryKeyStrategy primaryKeyStrategy = PrimaryKeyResolver.findStrategy(configModel.getPkGeneratorStrategy(),
 				tableName);
-		String entityName = StringUtil.toHumpStr(tableName, true, true);
 		quickVO.setApiDoc(quickModel.getApiDoc());
 		quickVO.setReturnSelf(supportLinkSet);
 		quickVO.setAbstractPath(configModel.getAbstractPath());
@@ -333,12 +340,26 @@ public class QuickVoRunner {
 			quickVO.setTableRemark(StringUtil.escapeComment(tableMeta.getTableRemark()));
 		}
 		quickVO.setEntityPackage(quickModel.getEntityPackage());
-		// 截取类名前面的模块标识名称(一般数据库表名前缀为特定的模块名称)
+		// 截取类名前面的模块标识名称(一般数据库表名前缀为特定的模块名称);
+		// 前缀优先在原始表名上剥离(SAG_ 含下划线,转驼峰后再比较会匹配不上)
 		quickVO.setEntityName(StringUtil.firstToUpperCase(StringUtil.replaceStr(quickModel.getEntityName(),
-				"#{subName}", StringUtil.subStart(entityName, quickModel.getEntitySubstr()))));
+				"#{subName}", StringUtil.subHumpStr(tableName, quickModel.getEntitySubstr()))));
 		quickVO.setVoPackage(quickModel.getVoPackage());
 		quickVO.setVoName(StringUtil.firstToUpperCase(StringUtil.replaceStr(quickModel.getVoName(), "#{subName}",
-				StringUtil.subStart(entityName, quickModel.getVoSubstr()))));
+				StringUtil.subHumpStr(tableName, quickModel.getVoSubstr()))));
+		// 类名/包名先校验:表名含数字开头/连字符/空格时生成物无法编译,须在生成阶段失败并指明表
+		boolean namesValid = true;
+		if (quickModel.isHasEntity()) {
+			namesValid = TableProcessor.validateGeneratedType(context, tableName, Msg.get("实体", "entity"),
+					quickVO.getEntityName(), quickVO.getEntityPackage());
+		}
+		if (quickModel.isHasVO()) {
+			namesValid = TableProcessor.validateGeneratedType(context, tableName, Msg.get("VO", "vo"),
+					quickVO.getVoName(), quickVO.getVoPackage()) && namesValid;
+		}
+		if (!namesValid) {
+			return toUpperCase;
+		}
 		boolean isTable = !"VIEW".equals(quickVO.getType());
 		// 单表处理日志:表名→目标类一览(在元数据提取前输出,便于定位卡在哪张表)
 		context.getLogger().info((isTable ? Msg.get("处理表:", "Processing table ") : Msg.get("处理视图:", "Processing view "))
@@ -366,13 +387,52 @@ public class QuickVoRunner {
 		List<QuickColMeta> colList = TableProcessor.processTableCols(context, configModel, quickModel, tableName,
 				tableCols, isTable ? (List<TableConstractModel>) dbReader.getTableImpForeignKeys(tableName) : null,
 				impList, dbType, dialect, hasApiDoc, renderer);
+		// 分区元数据必须在主键策略推导之前提取并回标分区键:分区键参与复合主键时,
+		// processPartitionAndPk要据此把它标为辅助主键(否则singlePk/主键生成策略都会算错)。
+		// include.partition只控制@Partition/@PartitionKey渲染,不得改变主键推导结果
+		org.sagacity.quickvo.dialect.TablePartition tablePartition = dbReader.getTablePartition(tableName);
+		if (tablePartition != null) {
+			boolean partitionKeyMarked = colList.stream()
+					.anyMatch(col -> Boolean.TRUE.equals(col.getPartitionKey()));
+			if (!partitionKeyMarked && tablePartition.expression() != null
+					&& !tablePartition.expression().isBlank()) {
+				TableProcessor.markPartitionKeysByExpression(tablePartition.expression(), colList);
+			}
+			// 兜底回标出的分区键(如StarRocks:列元数据不返回分区标记)同样需要@PartitionKey import
+			if (includePartition && !impList.contains("org.sagacity.sqltoy.config.annotation.PartitionKey")
+					&& colList.stream().anyMatch(col -> Boolean.TRUE.equals(col.getPartitionKey()))) {
+				impList.add("org.sagacity.sqltoy.config.annotation.PartitionKey");
+			}
+		}
 		// 处理主键被其它表作为外键关联
-		CascadeResolver.processExportTables(quickVO, dbReader.getTableExportKeys(tableName), quickModel,
-				configModel.getCascadeConfig());
+		List<TableConstractModel> exportKeys = dbReader.getTableExportKeys(tableName);
+		if (!includeExternalCascade && exportKeys != null && !exportKeys.isEmpty()) {
+			List<TableConstractModel> filtered = CascadeResolver.filterExportTablesByMatched(exportKeys,
+					matchedTables);
+			if (filtered.size() < exportKeys.size()) {
+				List<String> skipped = new ArrayList<>();
+				for (TableConstractModel exportKey : exportKeys) {
+					if (exportKey.getPkRefTableName() != null
+							&& !matchedTables.contains(exportKey.getPkRefTableName().toLowerCase(java.util.Locale.ROOT))) {
+						skipped.add(exportKey.getPkRefTableName());
+					}
+				}
+				context.getLogger().info(Msg.get("表:", "Table ") + tableName
+						+ Msg.get(" 引用的子表不在本任务include范围内,已跳过对应@OneToMany(避免import本任务不生成的实体类;如需保留配置 one-to-many.include-external=true):",
+								" references child tables outside this task's include; their @OneToMany were skipped to avoid importing entities this task doesn't generate (set one-to-many.include-external=true to keep them): ")
+						+ skipped);
+			}
+			exportKeys = filtered;
+		}
+		CascadeResolver.processExportTables(quickVO, exportKeys, quickModel, configModel.getCascadeConfig());
 		// 判断表字段是否全部为非空约束
 		int notNullCnt = TableProcessor.judgeFullNotNull(colList);
 		quickVO.setFullNotNull(notNullCnt == colList.size() ? "1" : "0");
+		// 主键约束名:既用于@Entity(pk_constraint=)输出,也用于索引过滤(排除主键索引)。
+		// 即使skip.primary.constraint只想跳过注解输出,也不能把主键索引当普通@Index生成
+		String pkConstraintName = null;
 		if (isTable) {
+			pkConstraintName = dbReader.getTablePKConstraint(tableName);
 			List<String> pks = dbReader.getTablePrimaryKeys(tableName);
 			int pkSize = pks == null ? 0 : pks.size();
 			// 给字段打上主键标记
@@ -413,9 +473,9 @@ public class QuickVoRunner {
 									" pk columns, 0 matched): usually a schema/catalog misconfiguration matching same-name tables across schemas; treated as no primary key!"));
 				}
 			} else {
-				// 设置主键约束配置,对postgresql 有意义
+				// 设置主键约束配置,对postgresql 有意义(skip时仅不输出注解,仍用于索引过滤)
 				if (!skipPkConstraint) {
-					quickVO.setPkConstraint(dbReader.getTablePKConstraint(tableName));
+					quickVO.setPkConstraint(pkConstraintName);
 				}
 				PrimaryKeyResolver.applyStrategy(colList, onePk, filterAssistPK, primaryKeyStrategy, tableName,
 						impList);
@@ -423,12 +483,10 @@ public class QuickVoRunner {
 			// 业务主键不依赖库端主键存在:无库主键的表同样允许通过business-primary-key标注业务主键列
 			markBusinessId(quickVO, colList, businessIdConfig);
 		}
-		// 索引信息
-		quickVO.setIndexModels(dbReader.getIndexInfo(tableName, quickVO.getPkConstraint()));
+		// 索引信息(主键索引按pkConstraintName排除,与是否输出pk_constraint无关)
+		quickVO.setIndexModels(dbReader.getIndexInfo(tableName, pkConstraintName));
 		// 分区策略(pg/mysql/oracle),生成@Partition供sqltoy的DDL同步等场景消费
-		if (includePartition) {
-			org.sagacity.quickvo.dialect.TablePartition tablePartition = dbReader.getTablePartition(tableName);
-			if (tablePartition != null) {
+		if (includePartition && tablePartition != null) {
 				quickVO.setPartitionStrategy(tablePartition.strategy());
 				quickVO.setPartitionExpression(tablePartition.expression());
 				quickVO.setPartitionDefs(tablePartition.defs());
@@ -439,18 +497,17 @@ public class QuickVoRunner {
 						&& !impList.contains("org.sagacity.sqltoy.config.annotation.PartitionDef")) {
 					impList.add("org.sagacity.sqltoy.config.annotation.PartitionDef");
 				}
-			}
 		}
 		// MPP表引擎元数据(ClickHouse/Doris/StarRocks),生成@MppTable供sqltoy DDL生成还原引擎定义
 		org.sagacity.quickvo.dialect.MppTableInfo mppInfo = includeMppTable ? dbReader.getMppTableInfo(tableName) : null;
 		if (mppInfo != null) {
 			StringBuilder mppAnn = new StringBuilder("@MppTable(");
-			mppAnn.append("engine=\"").append(mppInfo.engine()).append("\"");
+			mppAnn.append("engine=\"").append(StringUtil.escapeJavaString(mppInfo.engine())).append("\"");
 			if (!mppInfo.engineArgs().isBlank()) {
-				mppAnn.append(", engineArgs=\"").append(mppInfo.engineArgs()).append("\"");
+				mppAnn.append(", engineArgs=\"").append(StringUtil.escapeJavaString(mppInfo.engineArgs())).append("\"");
 			}
 			if (!mppInfo.keyModel().isBlank()) {
-				mppAnn.append(", keyModel=\"").append(mppInfo.keyModel()).append("\"");
+				mppAnn.append(", keyModel=\"").append(StringUtil.escapeJavaString(mppInfo.keyModel())).append("\"");
 			}
 			if (mppInfo.orderBy().length > 0) {
 				mppAnn.append(", orderBy={").append(csvQuoted(mppInfo.orderBy())).append("}");
@@ -475,6 +532,14 @@ public class QuickVoRunner {
 		// 字段名合法性/唯一性校验(须在冲突消歧之后):命名与生成物保持历史行为,
 		// 仅把"生成的字段/getter无法编译"提前暴露为插件错误并指明表与列
 		TableProcessor.validateJavaFieldNames(context, tableName, colList);
+		// 所有元数据提取与生成前校验已完成、尚未调用writer.write:本表新增了错误就整表跳过,
+		// 避免失败运行把仍可用的既有实体/VO改写成缺@Id/@Index/非法字段的半成品
+		if (context.getErrors().size() > errorsBeforeTable) {
+			context.getLogger().warning(Msg.get("表:", "Table: ") + tableName
+					+ Msg.get(" 处理过程中发现错误,已跳过该表全部产物的写入,既有文件保持不变!",
+							" had errors while preparing metadata, skipped writing all artifacts to preserve existing files!"));
+			return toUpperCase;
+		}
 		// 应用extra-annotations配置的表级/字段级扩展注解及其import
 		applyExtraAnnotations(quickVO, colList, impList, configModel, tableName);
 		// 重新生成时继承旧文件中的sqltoy语义注解(DataVersion/Secure/Tenant/Translate等),
@@ -512,7 +577,7 @@ public class QuickVoRunner {
 				}
 				// 创建abstract entity文件
 				writer.write(
-						entityDir + File.separator + configModel.getAbstractPath() + File.separator + "Abstract"
+						entityDir + File.separator + configModel.getAbstractPathDir() + File.separator + "Abstract"
 								+ quickVO.getEntityName() + ".java",
 						Template.ENTITY_ABSTRACT, quickVO, SerialKind.ABSTRACT_ENTITY, WriteMode.OVERWRITE_IF_CHANGED);
 				if (hasClassApiDoc) {
@@ -554,7 +619,7 @@ public class QuickVoRunner {
 				}
 				// 创建抽象dto
 				writer.write(
-						voPackageDir + File.separator + configModel.getAbstractPath() + File.separator + "Abstract"
+						voPackageDir + File.separator + configModel.getAbstractPathDir() + File.separator + "Abstract"
 								+ quickVO.getVoName() + ".java",
 						Template.DTO_ABSTRACT, quickVO, SerialKind.ABSTRACT_VO, WriteMode.OVERWRITE_IF_CHANGED);
 				if (hasClassApiDoc) {
@@ -629,11 +694,7 @@ public class QuickVoRunner {
 		Set<String> pkTypes = new HashSet<>();
 		for (QuickColMeta column : columns) {
 			if ("1".equals(column.getPkFlag())) {
-				String resultType = column.getResultType();
-				// 全限定类型模板原样输出,无需import
-				if (resultType != null && resultType.indexOf('.') == -1) {
-					pkTypes.add(resultType);
-				}
+				collectPkTypeNames(column.getResultType(), pkTypes);
 			}
 		}
 		// 保持全量import的原有顺序,输出顺序稳定
@@ -644,6 +705,27 @@ public class QuickVoRunner {
 			}
 		}
 		return filtered;
+	}
+
+	/**
+	 * 收集主键构造器参数类型引用的简单类型名:数组/泛型须按各组成类型收集,
+	 * 否则"BigDecimal[]"/"List<BigDecimal>"与import简单名"BigDecimal"/"List"比对恒不相等,
+	 * 实现类缺import导致产物编译失败
+	 */
+	private static void collectPkTypeNames(String resultType, Set<String> pkTypes) {
+		if (resultType == null) {
+			return;
+		}
+		String type = resultType.trim();
+		// 全限定且非泛型/数组:模板原样输出,无需import
+		if (type.indexOf('.') > -1 && type.indexOf('<') == -1 && type.indexOf('[') == -1) {
+			return;
+		}
+		for (String token : type.split("[^A-Za-z0-9_$]+")) {
+			if (!token.isEmpty()) {
+				pkTypes.add(token);
+			}
+		}
 	}
 
 	/**
@@ -661,14 +743,33 @@ public class QuickVoRunner {
 			if (!tableName.matches("(?i)".concat(config.getTableName()))) {
 				continue;
 			}
-			classAnnotations.addAll(config.getClassAnnotations());
+			for (String annotation : config.getClassAnnotations()) {
+				// 一个元素可写多条注解:按条拆分再去重,否则捆绑元素提取的"简单名"含换行与后续注解,
+				// 同名去重永远落空,产物重复输出同名注解(不可重复注解编译失败)
+				for (String entry : org.sagacity.quickvo.core.AnnotationCarryOver.splitAnnotations(annotation)) {
+					// 多条table配置可同时命中:不同注解累加,同名注解以最后配置为准
+					String simpleName = annotationSimpleName(entry);
+					classAnnotations.removeIf(existing -> annotationSimpleName(existing).equals(simpleName));
+					classAnnotations.add(entry);
+				}
+			}
 			for (QuickColMeta colMeta : colList) {
 				String annotation = config.getFieldAnnotations()
-						.get(colMeta.getColName().replaceAll("\\_|\\-", "").toLowerCase());
+						.get(colMeta.getColName().replaceAll("\\_|\\-", "").toLowerCase(java.util.Locale.ROOT));
 				if (annotation != null) {
-					String joined = annotation.replace("\r\n", "\n").replace("\n", "\r\n\t");
-					colMeta.setExtraAnnotations(
-							joined.endsWith("\t") ? joined.substring(0, joined.length() - 1) : joined);
+					// 多条table配置同时命中同一字段时合并各自注解(不同名保留,同名以后配置为准),
+					// 不能后一条直接覆盖前一条导致正则范围较大的配置注解静默丢失
+					List<String> merged = new ArrayList<>();
+					if (colMeta.getExtraAnnotations() != null && !colMeta.getExtraAnnotations().isEmpty()) {
+						merged.addAll(org.sagacity.quickvo.core.AnnotationCarryOver
+								.splitAnnotations(colMeta.getExtraAnnotations()));
+					}
+					for (String incoming : org.sagacity.quickvo.core.AnnotationCarryOver.splitAnnotations(annotation)) {
+						String simpleName = annotationSimpleName(incoming);
+						merged.removeIf(existing -> annotationSimpleName(existing).equals(simpleName));
+						merged.add(incoming);
+					}
+					colMeta.setExtraAnnotations(String.join("\r\n\t", merged));
 				}
 			}
 			for (String imp : config.getImports()) {
@@ -697,7 +798,7 @@ public class QuickVoRunner {
 		}
 		// 承载字段的文件:有抽象类为AbstractX,否则为实体本身
 		String fieldFile = quickModel.isHasAbstractEntity()
-				? entityDir + File.separator + configModel.getAbstractPath() + File.separator + "Abstract"
+				? entityDir + File.separator + configModel.getAbstractPathDir() + File.separator + "Abstract"
 						+ quickVO.getEntityName() + ".java"
 				: entityDir + File.separator + quickVO.getEntityName() + ".java";
 		java.io.File existing = new java.io.File(fieldFile);
@@ -720,7 +821,7 @@ public class QuickVoRunner {
 		List<String> cascadeTables = new ArrayList<>();
 		if (configModel.getCascadeConfig() != null) {
 			for (org.sagacity.quickvo.model.CascadeModel cascade : configModel.getCascadeConfig()) {
-				cascadeTables.add(cascade.getTableName().toLowerCase());
+				cascadeTables.add(cascade.getTableName().toLowerCase(java.util.Locale.ROOT));
 			}
 		}
 		// 类级注解继承(xml extra-annotations优先,同名去重)
@@ -729,7 +830,7 @@ public class QuickVoRunner {
 		for (String annotation : carried.classAnnotations) {
 			if (!containsAnnotation(classMerged, annotation)) {
 				classMerged.add(annotation);
-				addCarryImport(impList, carried, annotation);
+				org.sagacity.quickvo.core.AnnotationCarryOver.addCarryImports(impList, carried, annotation);
 			}
 		}
 		if (!classMerged.isEmpty()) {
@@ -737,14 +838,16 @@ public class QuickVoRunner {
 		}
 		// 字段级注解继承
 		for (QuickColMeta colMeta : colList) {
-			List<String> olds = carried.fieldAnnotations.get(colMeta.getColJavaName().toLowerCase());
+			List<String> olds = carried.fieldAnnotations.get(colMeta.getColJavaName().toLowerCase(java.util.Locale.ROOT));
 			if (olds == null || olds.isEmpty()) {
 				continue;
 			}
 			List<String> merged = new ArrayList<>();
 			String existingExtra = colMeta.getExtraAnnotations();
 			if (existingExtra != null && !existingExtra.isEmpty()) {
-				merged.add(existingExtra);
+				// extra-annotations的字段注解可能是一段多行文本,必须拆成单条注解再参与去重:
+				// 历史实现把整段当一个元素,containsAnnotation只能识别第一条,重生成时相同注解逐次叠加
+				merged.addAll(org.sagacity.quickvo.core.AnnotationCarryOver.splitAnnotations(existingExtra));
 			}
 			for (String annotation : olds) {
 				// BusinessId:quickvo.xml配置命中时quickvo生成结果为准,跳过继承
@@ -763,7 +866,7 @@ public class QuickVoRunner {
 				}
 				if (!containsAnnotation(merged, annotation)) {
 					merged.add(annotation);
-					addCarryImport(impList, carried, annotation);
+					org.sagacity.quickvo.core.AnnotationCarryOver.addCarryImports(impList, carried, annotation);
 				}
 			}
 			if (merged.size() > 0) {
@@ -784,40 +887,24 @@ public class QuickVoRunner {
 				// 关联字段名按模板规则:uncap(实体名)+复数(原名以s结尾加es,否则加s)
 				String refJavaName = exportTable.getPkRefTableJavaName();
 				String refFieldName = (StringUtil.firstToLowerCase(refJavaName)
-						+ (refJavaName.endsWith("s") ? "es" : "s")).toLowerCase();
+						+ (refJavaName.endsWith("s") ? "es" : "s")).toLowerCase(java.util.Locale.ROOT);
 				String oneToMany = carried.oneToManyByField.get(refFieldName);
 				if (oneToMany == null) {
 					continue;
 				}
-				java.util.regex.Matcher load = java.util.regex.Pattern.compile("load=\"([^\"]*)\"").matcher(oneToMany);
-				java.util.regex.Matcher update = java.util.regex.Pattern.compile("update=\"([^\"]*)\"")
-						.matcher(oneToMany);
-				java.util.regex.Matcher orderBy = java.util.regex.Pattern.compile("orderBy=\"([^\"]*)\"")
-						.matcher(oneToMany);
-				if (load.find()) {
-					exportTable.setLoad(load.group(1));
-				}
-				if (update.find()) {
-					exportTable.setUpdateSql(update.group(1));
-				}
-				if (orderBy.find()) {
-					exportTable.setOrderBy(orderBy.group(1));
-				}
-				if (oneToMany.contains("delete=true")) {
-					exportTable.setDeleteRule(1);
-				}
+				org.sagacity.quickvo.core.AnnotationCarryOver.applyOneToManyTuning(exportTable, oneToMany);
 			}
 		}
 	}
 
-	/** 列名/属性数组转"v1","v2"形式 */
+	/** 列名/属性数组转"v1","v2"形式(值按Java字符串字面量转义) */
 	private String csvQuoted(String[] values) {
 		StringBuilder result = new StringBuilder();
 		for (int i = 0; i < values.length; i++) {
 			if (i > 0) {
 				result.append(",");
 			}
-			result.append("\"").append(values[i]).append("\"");
+			result.append("\"").append(StringUtil.escapeJavaString(values[i])).append("\"");
 		}
 		return result.toString();
 	}
@@ -833,33 +920,34 @@ public class QuickVoRunner {
 		return false;
 	}
 
-	/** 提取注解简单名(兼容全限定名形式) */
+	/**
+	 * 提取注解简单名(兼容全限定名形式):只读取首个注解类型标识符,
+	 * 不把后续折行续文或注释文本计入名字,否则同名注解会因附加注释不同而无法去重
+	 */
 	private String annotationSimpleName(String annotation) {
+		if (annotation == null) {
+			return "";
+		}
 		String name = annotation.trim();
 		if (name.startsWith("@")) {
-			name = name.substring(1);
+			name = name.substring(1).trim();
 		}
-		int paren = name.indexOf('(');
-		if (paren > -1) {
-			name = name.substring(0, paren);
-		}
-		int dot = name.lastIndexOf('.');
-		return dot > -1 ? name.substring(dot + 1) : name;
-	}
-
-	/** 简单名形式的继承注解需要import(全限定名形式不需要) */
-	private void addCarryImport(List<String> impList,
-			org.sagacity.quickvo.core.AnnotationCarryOver.CarryOverResult carried, String annotation) {
-		String simpleName = annotationSimpleName(annotation);
-		boolean fullyQualified = annotation.contains("." + simpleName) && !annotation.startsWith("@" + simpleName);
-		if (fullyQualified) {
-			return;
-		}
-		for (String imp : carried.imports) {
-			if (imp.endsWith("." + simpleName) && !impList.contains(imp)) {
-				impList.add(imp);
+		int end = 0;
+		while (end < name.length()) {
+			char ch = name.charAt(end);
+			if (ch == '.' || Character.isJavaIdentifierPart(ch)) {
+				end++;
+			} else {
+				break;
 			}
 		}
+		if (end == 0) {
+			// 纯注释/无法解析的条目保留原文作为键,避免与后续注解或其它注释互相误删
+			return name;
+		}
+		String qualifiedName = name.substring(0, end);
+		int dot = qualifiedName.lastIndexOf('.');
+		return dot > -1 ? qualifiedName.substring(dot + 1) : qualifiedName;
 	}
 
 	/**
@@ -883,18 +971,21 @@ public class QuickVoRunner {
 					"/*-   postgresql family: schema=schema name (usually lowercase public), catalog normally not needed\n"));
 		case SQLSERVER -> guide.append(Msg.get("/*-   sqlserver: catalog=数据库名,schema=dbo等架构名\n",
 				"/*-   sqlserver: catalog=database name, schema=schema name like dbo\n"));
-		case DB2 -> guide.append(Msg.get("/*-   db2: schema=用户名(通常大写),catalog=数据库名\n",
-				"/*-   db2: schema=username (usually UPPERCASE), catalog=database name\n"));
+		case DB2 -> guide.append(Msg.get("/*-   db2: schema=用户名(通常大写),不要配置catalog(库名已在连接URL中,DB2的JDBC元数据传catalog会取不到表)\n",
+				"/*-   db2: schema=username (usually UPPERCASE), do not set catalog (the database name is in the URL; DB2 JDBC metadata returns no rows when catalog is passed)\n"));
 		case DM -> guide.append(Msg.get("/*-   达梦: schema=用户名(通常大写),如SYSDBA\n",
 				"/*-   DM (Dameng): schema=username (usually UPPERCASE), e.g. SYSDBA\n"));
 		case KINGBASE -> guide.append(Msg.get("/*-   金仓: schema=模式名(默认public)\n",
 				"/*-   Kingbase: schema=schema name (default public)\n"));
+		case IOTDB -> guide.append(Msg.get("/*-   iotdb 2.0表模型: schema=数据库名(不配置时取URL中的库名),catalog无需配置;URL必须带sql_dialect=table\n",
+				"/*-   iotdb 2.0 table model: schema=database name (falls back to the database in the URL), no catalog; the URL must contain sql_dialect=table\n"));
 		default -> guide.append(Msg.get("/*-   通用建议: 先同时去除schema和catalog配置重试,再按数据库类型补配\n",
 				"/*-   General advice: remove schema and catalog first and retry, then add per database type\n"));
 		}
 		List<String> schemas = dbReader.listSchemas();
 		List<String> catalogs = dbReader.listCatalogs();
-		if (!catalogs.isEmpty()) {
+		// iotdb驱动的getCatalogs返回的也是数据库名,与schema清单重复且会误导用户去配catalog
+		if (!catalogs.isEmpty() && dbType != DbType.IOTDB) {
 			guide.append(Msg.get("/*-   当前可用catalog(","/*-   Available catalogs(")).append(catalogs.size()).append(Msg.get("个): ","): ")).append(String.join(",", catalogs))
 					.append("\n");
 		}

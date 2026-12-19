@@ -78,6 +78,51 @@ public class TypeMappingTableTest {
 	}
 
 	@Test
+	public void sqlServerTableShouldBeConsistent() {
+		assertNoDeadRows("SqlServer", SqlServerTypeMappings.jdbcTypeMapping);
+		assertJdbcAryCovers("SqlServer", SqlServerTypeMappings.jdbcTypeMapping, SqlServerTypeMappings.jdbcAry);
+	}
+
+	@Test
+	public void iotdbTableShouldBeConsistent() {
+		assertNoDeadRows("IoTDB", IoTDBTypeMappings.jdbcTypeMapping);
+		assertJdbcAryCovers("IoTDB", IoTDBTypeMappings.jdbcTypeMapping, IoTDBTypeMappings.jdbcAry);
+	}
+
+	@Test
+	public void iotdbTypesShouldMapAccurately() {
+		assertEquals("Integer", TypeMappingResolver.defaultJavaType("INT32", "iotdb", DbType.IOTDB)[0]);
+		assertEquals("Long", TypeMappingResolver.defaultJavaType("INT64", "iotdb", DbType.IOTDB)[0]);
+		assertEquals("Float", TypeMappingResolver.defaultJavaType("FLOAT", "iotdb", DbType.IOTDB)[0]);
+		assertEquals("Double", TypeMappingResolver.defaultJavaType("DOUBLE", "iotdb", DbType.IOTDB)[0]);
+		assertEquals("Boolean", TypeMappingResolver.defaultJavaType("BOOLEAN", "iotdb", DbType.IOTDB)[0]);
+		assertEquals("String", TypeMappingResolver.defaultJavaType("STRING", "iotdb", DbType.IOTDB)[0]);
+		assertEquals("String", TypeMappingResolver.defaultJavaType("TEXT", "iotdb", DbType.IOTDB)[0]);
+		assertEquals("byte[]", TypeMappingResolver.defaultJavaType("BLOB", "iotdb", DbType.IOTDB)[0]);
+		assertEquals("Timestamp", TypeMappingResolver.defaultJavaType("TIMESTAMP", "iotdb", DbType.IOTDB)[0]);
+		assertEquals("LocalDate", TypeMappingResolver.defaultJavaType("DATE", "iotdb", DbType.IOTDB)[0]);
+		assertEquals("INTEGER", TypeMappingResolver.toJdbcType("INT32", DbType.IOTDB));
+		assertEquals("BIGINT", TypeMappingResolver.toJdbcType("INT64", DbType.IOTDB));
+		assertEquals("VARCHAR", TypeMappingResolver.toJdbcType("STRING", DbType.IOTDB));
+		assertEquals("VARCHAR", TypeMappingResolver.toJdbcType("TEXT", DbType.IOTDB));
+		assertEquals("BLOB", TypeMappingResolver.toJdbcType("BLOB", DbType.IOTDB));
+		assertEquals("TIMESTAMP", TypeMappingResolver.toJdbcType("TIMESTAMP", DbType.IOTDB));
+		assertEquals("DATE", TypeMappingResolver.toJdbcType("DATE", DbType.IOTDB));
+	}
+
+	@Test
+	public void floatPrecisionShouldMatchDialect() {
+		// SQL Server的float默认8字节双精度,映射Double避免精度丢失;real才是4字节单精度
+		assertEquals("Double", TypeMappingResolver.defaultJavaType("float", "sqlserver", DbType.SQLSERVER)[0]);
+		assertEquals("Float", TypeMappingResolver.defaultJavaType("real", "sqlserver", DbType.SQLSERVER)[0]);
+		// MySQL的float是4字节单精度,保持Float
+		assertEquals("Float", TypeMappingResolver.defaultJavaType("float", "mysql", DbType.MYSQL)[0]);
+		// FLOAT8为8字节双精度,与_FLOAT8->Double[]一致
+		assertEquals("Double", TypeMappingResolver.defaultJavaType("float8", "mysql", DbType.MYSQL)[0]);
+		assertEquals("Double", TypeMappingResolver.defaultJavaType("float8", "postgresql", DbType.POSTGRESQL)[0]);
+	}
+
+	@Test
 	public void newlyAddedTypesShouldMap() {
 		// pg系统类型(此前兜底String+警告)
 		assertEquals("String", TypeMappingResolver.defaultJavaType("oid", "postgresql", DbType.POSTGRESQL)[0]);
@@ -103,5 +148,30 @@ public class TypeMappingTableTest {
 		assertEquals("INTEGER", TypeMappingResolver.toJdbcType("BINARY_INTEGER", DbType.ORACLE));
 		// h2的CHARACTER VARYING
 		assertEquals("VARCHAR", TypeMappingResolver.toJdbcType("CHARACTER VARYING", DbType.H2));
+	}
+
+	@Test
+	public void h2StandardSqlTypeNamesShouldMapToJavaTypes() {
+		// H2 2.5的TYPE_NAME上报标准SQL长名称,JDBC映射表已有但Java类型映射缺失会退化成String
+		assertEquals("DOUBLE", TypeMappingResolver.toJdbcType("DOUBLE PRECISION", DbType.H2));
+		assertEquals("BLOB", TypeMappingResolver.toJdbcType("BINARY LARGE OBJECT", DbType.H2));
+		assertEquals("CLOB", TypeMappingResolver.toJdbcType("CHARACTER LARGE OBJECT", DbType.H2));
+		assertEquals("Double", TypeMappingResolver.defaultJavaType("double precision", "h2", DbType.H2)[0]);
+		assertEquals("byte[]", TypeMappingResolver.defaultJavaType("binary large object", "h2", DbType.H2)[0]);
+		assertEquals("String", TypeMappingResolver.defaultJavaType("character large object", "h2", DbType.H2)[0]);
+	}
+
+	@Test
+	public void timezoneTypeNamesShouldMapToOffsetTypes() {
+		// 各驱动上报的时区类型名空白/大小写/精度变体不同,Java映射必须与JDBC类型映射使用同一归一规则
+		assertEquals("OffsetDateTime",
+				TypeMappingResolver.defaultJavaType("TIMESTAMP WITH TIME ZONE", "h2", DbType.H2)[0]);
+		assertEquals("OffsetDateTime",
+				TypeMappingResolver.defaultJavaType("timestamp(6) with time zone", "oracle", DbType.ORACLE)[0]);
+		assertEquals("OffsetDateTime",
+				TypeMappingResolver.defaultJavaType("timestamp(6) with local time zone", "oracle", DbType.ORACLE)[0]);
+		assertEquals("OffsetTime", TypeMappingResolver.defaultJavaType("TIME WITH TIME ZONE", "h2", DbType.H2)[0]);
+		assertEquals("TIMESTAMP_WITH_TIMEZONE",
+				TypeMappingResolver.toJdbcType("timestamp(6) with time zone", DbType.ORACLE));
 	}
 }

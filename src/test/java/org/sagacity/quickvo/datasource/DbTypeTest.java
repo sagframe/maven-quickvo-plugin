@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Test;
 import org.sagacity.quickvo.typemapping.DefaultTypeMappings;
+import org.sagacity.quickvo.typemapping.IoTDBTypeMappings;
 import org.sagacity.quickvo.typemapping.PostgresTypeMappings;
 
 /**
@@ -115,5 +116,22 @@ public class DbTypeTest {
 		assertEquals(DbType.MYSQL, DbType.resolve(null, "MySQL", 9));
 		assertEquals(DbType.POSTGRESQL14, DbType.resolve("jdbc:postgresql://localhost:5433/postgres", "PostgreSQL", 14));
 		assertEquals(DbType.POSTGRESQL, DbType.resolve("jdbc:postgresql://localhost:5433/postgres", "PostgreSQL", 16));
+	}
+
+	@Test
+	public void iotdbShouldOnlyResolveTableModelUrl() {
+		String tableUrl = "jdbc:iotdb://localhost:6667/sqltoy_iotdb_probe?sql_dialect=table";
+		assertEquals(DbType.IOTDB, DbType.resolve(tableUrl, "IoTDB", 2));
+		// 参数大小写/顺序/附加参数不影响
+		assertEquals(DbType.IOTDB,
+				DbType.resolve("jdbc:iotdb://localhost:6667/db?x=y&SQL_DIALECT=TABLE#ignored", "IoTDB", 2));
+		// 树模型/缺参数与仅产品名都无法区分,不得误接表模型方言
+		assertEquals(DbType.UNDEFINE,
+				DbType.resolve("jdbc:iotdb://localhost:6667/db?sql_dialect=tree", "IoTDB", 2));
+		assertEquals(DbType.UNDEFINE, DbType.resolve("jdbc:iotdb://localhost:6667/db", "IoTDB", 2));
+		assertEquals(DbType.UNDEFINE, DbType.resolve("IoTDB", 2));
+		assertEquals("iotdb", DbType.IOTDB.dialectName());
+		assertEquals(IoTDBTypeMappings.jdbcTypeMapping, DbType.IOTDB.jdbcTypeMapping());
+		assertEquals(IoTDBTypeMappings.jdbcAry, DbType.IOTDB.jdbcTypeAry());
 	}
 }

@@ -103,6 +103,10 @@ public class FileUtil {
 			return false;
 		}
 		if (System.getProperty("os.name").toUpperCase(java.util.Locale.ROOT).contains("WINDOWS")) {
+			// UNC路径(\\server\share 或 //server/share)同样是绝对根路径
+			if (path.startsWith("\\\\") || path.startsWith("//")) {
+				return true;
+			}
 			// Windows盘符=单字母+冒号+路径分隔符;历史正则^[a-zA-Z]+:\w*配合find语义
 			// 会把"classpath:xxx"等多字母冒号前缀误判为绝对路径
 			return StringUtil.matches(path, "^[a-zA-Z]:[\\\\/]");
@@ -111,16 +115,26 @@ public class FileUtil {
 	}
 
 	/**
-	 * 新建目录(已存在则跳过)
+	 * 新建目录(已存在则跳过;失败重试一次,仍失败抛异常——吞掉只会让失败
+	 * 延迟到写文件时以"找不到路径"的形式更难定位)
 	 */
 	public static void createFolder(String folderPath) {
-		try {
-			File dir = new File(folderPath);
-			if (!dir.exists()) {
-				dir.mkdirs();
+		File dir = new File(folderPath);
+		if (dir.exists()) {
+			return;
+		}
+		// File.mkdirs在Windows下clean后立即重建存在delete-pending竞态(杀毒/索引句柄),
+		// 会静默返回false;重试一次并复核,仍失败即失败
+		if (!dir.mkdirs() && !dir.exists()) {
+			try {
+				Thread.sleep(50L);
+			} catch (InterruptedException ie) {
+				Thread.currentThread().interrupt();
 			}
-		} catch (Exception e) {
-			System.err.println(Msg.get("创建目录失败: ","Failed to create directory: ") + folderPath + " -> " + e.getMessage());
+			if (!dir.mkdirs() && !dir.exists()) {
+				throw new RuntimeException(
+						Msg.get("创建目录失败: ", "Failed to create directory: ") + folderPath);
+			}
 		}
 	}
 
@@ -171,8 +185,14 @@ public class FileUtil {
 		File tmpFile = new File(basePath);
 		String lastFile = tmpFile.getPath();
 		while (realFile.startsWith(pattern)) {
-			lastFile = tmpFile.getParent();
-			tmpFile = tmpFile.getParentFile();
+			File parent = tmpFile.getParentFile();
+			if (parent == null) {
+				// 已到文件系统根目录:多余的..无法继续回退,丢弃避免tmpFile变null后NPE
+				realFile = realFile.substring(3);
+				continue;
+			}
+			lastFile = parent.getPath();
+			tmpFile = parent;
 			realFile = realFile.substring(3);
 		}
 		return linkPath(lastFile, realFile);
@@ -188,6 +208,10 @@ public class FileUtil {
 		String trimmed = fileName.trim();
 		if (trimmed.toLowerCase(java.util.Locale.ROOT).startsWith("classpath:")) {
 			String realPath = trimmed.substring(10).trim();
+			if (realPath.isEmpty()) {
+				// "classpath:" 未给资源路径:按不存在处理,避免charAt(0)抛SIOOBE
+				return null;
+			}
 			if (realPath.charAt(0) == '/') {
 				realPath = realPath.substring(1);
 			}
@@ -208,6 +232,10 @@ public class FileUtil {
 	 * 获取classpath资源流(兼容容器类加载器)
 	 */
 	public static InputStream getResourceAsStream(String resource) {
+		// 入参null或空串时无资源可查,返回null由调用方处理(空串charAt会抛SIOOBE)
+		if (resource == null || resource.isEmpty()) {
+			return null;
+		}
 		String realRes = resource.charAt(0) == '/' ? resource.substring(1) : resource;
 		InputStream result = Thread.currentThread().getContextClassLoader().getResourceAsStream(realRes);
 		if (result == null) {

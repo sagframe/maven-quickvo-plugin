@@ -1,8 +1,5 @@
 package org.sagacity.quickvo.render;
 
-import java.io.BufferedWriter;
-import java.io.FileOutputStream;
-import java.io.OutputStreamWriter;
 import java.io.StringWriter;
 import java.io.Writer;
 import java.nio.charset.Charset;
@@ -55,6 +52,8 @@ public final class TemplateRenderer {
 	private final Configuration cfg;
 	private final Charset charset;
 	private final AtomicLong adhocSeq = new AtomicLong();
+	/** 动态模板按内容复用注册名:api-doc字段模板对每列都相同,逐列注册会随表数×列数无限累积 */
+	private final Map<String, String> adhocNames = new java.util.concurrent.ConcurrentHashMap<>();
 	/** 模板内注释等静态文案的双语开关,构造时取值(晚于xml语言设置) */
 	private final Map<String, Object> sharedModel = new HashMap<>(Map.of(
 			"isZh", Msg.isChinese(),
@@ -104,19 +103,28 @@ public final class TemplateRenderer {
 	}
 
 	/**
-	 * 渲染动态模板(api-doc的class/field模板等)
+	 * 渲染动态模板(api-doc的class/field模板等);相同模板内容复用同一注册名,
+	 * 避免逐列渲染时模板缓存随表数×列数无限增长
 	 */
 	public String renderAdhoc(String[] keys, Object[] values, String templateContent) {
 		if (keys == null || values == null) {
 			return null;
 		}
-		String name = "adhoc-" + adhocSeq.incrementAndGet();
-		loader.putTemplate(name, templateContent);
+		String name = adhocNames.computeIfAbsent(templateContent, content -> {
+			String key = "adhoc-" + adhocSeq.incrementAndGet();
+			loader.putTemplate(key, content);
+			return key;
+		});
 		Map<String, Object> root = new HashMap<>(sharedModel);
 		for (int i = 0; i < keys.length; i++) {
 			root.put(keys[i], values[i]);
 		}
 		return process(name, root);
+	}
+
+	/** 已注册的动态模板数量(供单测验证按内容复用、不随渲染次数增长) */
+	int adhocTemplateCount() {
+		return adhocNames.size();
 	}
 
 	/** 字符串写盘(编码与模板一致),供增量合并结果落盘复用 */
@@ -167,10 +175,29 @@ public final class TemplateRenderer {
 	}
 
 	private void writeToFile(String content, String distFile) {
-		try (FileOutputStream out = new FileOutputStream(distFile);
-				Writer writer = new BufferedWriter(new OutputStreamWriter(out, charset))) {
-			writer.write(content);
-			writer.flush();
+		try {
+			// 写盘前幂等确保父目录存在:目录准备与写文件分离时,Windows下clean后重建
+			// 存在delete-pending竞态,File.mkdirs可能静默返回false导致此处"找不到路径";
+			// 写文件自身兜底(Files.createDirectories对已存在目录无操作)
+			java.nio.file.Path target = java.nio.file.Path.of(distFile);
+			java.nio.file.Path parent = target.toAbsolutePath().getParent();
+			java.nio.file.Files.createDirectories(parent);
+			// 临时文件+原子替换:直接截断重写时,写盘中途IO失败会把含用户手写代码的
+			// MERGE目标文件损毁成半截且无法自愈;同目录临时文件保证替换不跨文件系统
+			java.nio.file.Path tmp = java.nio.file.Files.createTempFile(parent, target.getFileName().toString(), ".tmp");
+			try {
+				try (Writer writer = java.nio.file.Files.newBufferedWriter(tmp, charset)) {
+					writer.write(content);
+				}
+				try {
+					java.nio.file.Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+							java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+				} catch (java.nio.file.AtomicMoveNotSupportedException e) {
+					java.nio.file.Files.move(tmp, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+				}
+			} finally {
+				java.nio.file.Files.deleteIfExists(tmp);
+			}
 		} catch (Exception e) {
 			throw new IllegalStateException(Msg.get("模板结果写文件失败:","Template write to file failed: ") + distFile + "," + e.getMessage(), e);
 		}

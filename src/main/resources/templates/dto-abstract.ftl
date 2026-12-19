@@ -36,6 +36,11 @@ import ${quickVO.voExtends};
 <#if (quickVO.version?exists)> * @version ${quickVO.version}</#if>
  * <#if (quickVO.tableRemark?exists && quickVO.tableRemark!='')>@description ${quickVO.tableName},${(quickVO.tableRemark!"")?replace("*/","*\\/")}</#if>  
  */
+<#if (quickVO.extraClassAnnotations?exists && quickVO.extraClassAnnotations?size>0)>
+<#list quickVO.extraClassAnnotations as extraAnn>
+${extraAnn}
+</#list>
+</#if>
 <#if (quickVO.lombok)>
 @Data
 <#if (quickVO.lombokChain)>
@@ -73,6 +78,9 @@ public class Abstract${quickVO.voName} implements Serializable {
 	/**
 	 * ${(column.colRemark!"")?replace("*/","*\\/")}
 	 */
+	</#if>
+	<#if (column.extraAnnotations?exists && column.extraAnnotations!='')>
+	${column.extraAnnotations}
 	</#if>
 	protected ${column.resultType} ${column.colJavaName?uncap_first};
 </#if>

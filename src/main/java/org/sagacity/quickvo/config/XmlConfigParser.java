@@ -9,6 +9,8 @@ import javax.xml.parsers.DocumentBuilder;
 import javax.xml.parsers.DocumentBuilderFactory;
 
 import org.sagacity.quickvo.QuickVoContext;
+import org.sagacity.quickvo.core.TableProcessor;
+import org.sagacity.quickvo.core.TypeMappingResolver;
 import org.sagacity.quickvo.datasource.DataSourceRegistry;
 import org.sagacity.quickvo.model.BusinessIdConfig;
 import org.sagacity.quickvo.model.CascadeModel;
@@ -125,10 +127,26 @@ public class XmlConfigParser {
 					FileUtil.skipPath(context.getBaseDir().toString(), configModel.getTargetDir()));
 		}
 		// 设置抽象类路径
+		String abstractPath = null;
 		if (tasks.hasAttribute("abstractPath")) {
-			configModel.setAbstractPath(properties.replace(tasks.getAttribute("abstractPath")));
+			abstractPath = properties.replace(tasks.getAttribute("abstractPath"));
 		} else if (tasks.hasAttribute("abstract-path")) {
-			configModel.setAbstractPath(properties.replace(tasks.getAttribute("abstract-path")));
+			abstractPath = properties.replace(tasks.getAttribute("abstract-path"));
+		}
+		if (abstractPath != null) {
+			// 抽象类子包会拼到 entityPackage/voPackage 之后并写入package声明与import,
+			// 非法或空值(如"base-entity"、空串)会产出无法编译的源码,必须在解析期报错
+			if (StringUtil.isBlank(abstractPath)) {
+				throw new IllegalArgumentException(Msg.get(
+						"abstract-path 不能为空:该属性是抽象类所在子包名,如base或base.entity",
+						"abstract-path must not be empty: it is the sub-package of abstract classes, e.g. base or base.entity"));
+			}
+			if (!TableProcessor.isValidJavaPackageName(abstractPath)) {
+				throw new IllegalArgumentException(Msg.get("abstract-path=[", "abstract-path=[") + abstractPath
+						+ Msg.get("] 不是合法的Java包名(点分标识符),请检查配置!",
+								"] is not a valid Java package name (dot-separated identifiers), please check the config!"));
+			}
+			configModel.setAbstractPath(abstractPath);
 		}
 		// 设置编码格式
 		if (tasks.hasAttribute("encoding")) {
@@ -140,7 +158,8 @@ public class XmlConfigParser {
 			Element quickvo = (Element) quickVOs.item(i);
 			boolean active = true;
 			if (quickvo.hasAttribute("active")) {
-				active = Boolean.parseBoolean(quickvo.getAttribute("active"));
+				// 兼容xsd:boolean的1/0写法:Boolean.parseBoolean("1")为false会静默丢弃任务
+				active = StringUtil.toBoolean(quickvo.getAttribute("active"), true);
 			}
 			// 生效的任务
 			if (active) {
@@ -200,12 +219,16 @@ public class XmlConfigParser {
 			while (relative.startsWith("/") || relative.startsWith("\\")) {
 				relative = relative.substring(1);
 			}
-			if (!relative.isEmpty()) {
-				for (String candidate : new String[] { relative, "src/main/resources/" + relative }) {
-					File file = new File(FileUtil.skipPath(context.getBaseDir().toString(), candidate));
-					if (file.isFile()) {
-						return file;
-					}
+			if (relative.isEmpty()) {
+				// "classpath:"未给资源路径:历史实现会拼出执行根目录(目录exists为true)后按XML解析目录,
+				// 报出"Content is not allowed in prolog"这类与配置无关的错误
+				throw new IllegalArgumentException(Msg.get("configFile配置为\"classpath:\"但未给出资源路径,如classpath:quickvo.xml",
+						"configFile is \"classpath:\" without a resource path, e.g. classpath:quickvo.xml"));
+			}
+			for (String candidate : new String[] { relative, "src/main/resources/" + relative }) {
+				File file = new File(FileUtil.skipPath(context.getBaseDir().toString(), candidate));
+				if (file.isFile()) {
+					return file;
 				}
 			}
 			// 仍取不到:按执行根路径给出待查文件,让错误信息指向实际查找位置而非"classpath:xxx"
@@ -244,29 +267,33 @@ public class XmlConfigParser {
 			quickModel.setFieldRidPrefix(
 					properties.replace(quickvo.getAttribute("fields-rid-prefix")).toLowerCase(java.util.Locale.ROOT));
 		}
-		if (quickvo.hasAttribute("include")) {
-			// *表示全部,等同于匹配所有表
-			if (!quickvo.getAttribute("include").equals("*")) {
-				quickModel.setIncludeTables(properties.replace(quickvo.getAttribute("include")));
-				if (!quickModel.getIncludeTables().startsWith("(?i)")) {
-					quickModel.setIncludeTables("(?i)".concat(quickModel.getIncludeTables()));
-				}
-				validateTableRegex("include", quickModel.getIncludeTables());
-			}
-		} else {
-			// XSD契约include为必填(use="required"),运行时同样强制:漏配时按"匹配全部"静默
-			// 生成整库所有表,风险远大于显式报错;需全量生成请显式写include="*"
+		// XSD契约include为必填(use="required"),运行时同样强制:漏配或空白时按"匹配全部"静默
+		// 生成整库所有表(空串会拼成"(?i)"按find语义命中所有表),风险远大于显式报错;
+		// 需全量生成请显式写include="*"
+		String includeAttr = quickvo.hasAttribute("include")
+				? properties.replace(quickvo.getAttribute("include")).trim() : "";
+		if (includeAttr.isEmpty()) {
 			throw new IllegalArgumentException(
 					Msg.get("任务缺少include属性(表名匹配正则,全量生成请写include=\"*\"):<task include=\"^SAG_\\w+\">",
 							"Task is missing the include attribute (table name regex; use include=\"*\" to match all tables): <task include=\"^SAG_\\w+\">"));
 		}
+		if (!includeAttr.equals("*")) {
+			quickModel.setIncludeTables(includeAttr);
+			if (!quickModel.getIncludeTables().startsWith("(?i)")) {
+				quickModel.setIncludeTables("(?i)".concat(quickModel.getIncludeTables()));
+			}
+			validateTableRegex("include", quickModel.getIncludeTables());
+		}
 		// 排除的表
 		if (quickvo.hasAttribute("exclude")) {
-			quickModel.setExcludeTables(properties.replace(quickvo.getAttribute("exclude")));
-			if (!quickModel.getExcludeTables().startsWith("(?i)")) {
-				quickModel.setExcludeTables("(?i)".concat(quickModel.getExcludeTables()));
+			String excludeAttr = properties.replace(quickvo.getAttribute("exclude"));
+			// 空exclude(或占位符解析为空)等同于不排除:否则"(?i)"空模式按find语义命中所有表,
+			// 会把include匹配到的表全部排掉(任务空跑/默认fail-on-empty直接失败)
+			if (StringUtil.isNotBlank(excludeAttr)) {
+				excludeAttr = excludeAttr.trim();
+				quickModel.setExcludeTables(excludeAttr.startsWith("(?i)") ? excludeAttr : "(?i)".concat(excludeAttr));
+				validateTableRegex("exclude", quickModel.getExcludeTables());
 			}
-			validateTableRegex("exclude", quickModel.getExcludeTables());
 		}
 		// 实体bean
 		NodeList nodeList = quickvo.getElementsByTagName("entity");
@@ -278,17 +305,17 @@ public class XmlConfigParser {
 			}
 			// 是否包含抽象类
 			if (entity.hasAttribute("has-abstract")) {
-				quickModel.setHasAbstractEntity(Boolean.parseBoolean(entity.getAttribute("has-abstract")));
+				quickModel.setHasAbstractEntity(StringUtil.toBoolean(entity.getAttribute("has-abstract"), true));
 			}
 			// 是否支持lombok
 			if (entity.hasAttribute("lombok")) {
-				quickModel.setEntityLombok(Boolean.parseBoolean(entity.getAttribute("lombok")));
+				quickModel.setEntityLombok(StringUtil.toBoolean(entity.getAttribute("lombok"), false));
 				if (quickModel.isEntityLombok()) {
 					quickModel.setHasAbstractEntity(false);
 				}
 			}
 			if (entity.hasAttribute("lombok-chain")) {
-				quickModel.setEntityLombokChain(Boolean.parseBoolean(entity.getAttribute("lombok-chain")));
+				quickModel.setEntityLombokChain(StringUtil.toBoolean(entity.getAttribute("lombok-chain"), false));
 				if (quickModel.isEntityLombokChain() && !quickModel.isEntityLombok()) {
 					quickModel.setEntityLombok(true);
 					quickModel.setHasAbstractEntity(false);
@@ -311,7 +338,7 @@ public class XmlConfigParser {
 				quickModel.setEntityExtends(properties.replace(entity.getAttribute("extends")));
 				if (entity.hasAttribute("skip-extends-fields")) {
 					quickModel.setSkipEntityExtendsFields(properties
-							.replace(entity.getAttribute("skip-extends-fields")).toLowerCase().replaceAll("\\s+", "")
+							.replace(entity.getAttribute("skip-extends-fields")).toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+", "")
 							.split("\\,"));
 				}
 			}
@@ -328,7 +355,7 @@ public class XmlConfigParser {
 			}
 			// 是否包含抽象类
 			if (vo.hasAttribute("has-abstract")) {
-				quickModel.setHasAbstractVO(Boolean.parseBoolean(vo.getAttribute("has-abstract")));
+				quickModel.setHasAbstractVO(StringUtil.toBoolean(vo.getAttribute("has-abstract"), false));
 			}
 			// 存放路径
 			if (vo.hasAttribute("to-dir")) {
@@ -339,13 +366,13 @@ public class XmlConfigParser {
 			}
 			// 是否支持lombok
 			if (vo.hasAttribute("lombok")) {
-				quickModel.setLombok(Boolean.parseBoolean(vo.getAttribute("lombok")));
+				quickModel.setLombok(StringUtil.toBoolean(vo.getAttribute("lombok"), false));
 				if (quickModel.isLombok()) {
 					quickModel.setHasAbstractVO(false);
 				}
 			}
 			if (vo.hasAttribute("lombok-chain")) {
-				quickModel.setLombokChain(Boolean.parseBoolean(vo.getAttribute("lombok-chain")));
+				quickModel.setLombokChain(StringUtil.toBoolean(vo.getAttribute("lombok-chain"), false));
 				// 设置lombok-chain默认设置了isLombok
 				if (quickModel.isLombokChain() && !quickModel.isLombok()) {
 					quickModel.setLombok(true);
@@ -362,11 +389,19 @@ public class XmlConfigParser {
 				quickModel.setVoExtends(properties.replace(vo.getAttribute("extends")));
 				if (vo.hasAttribute("skip-extends-fields")) {
 					quickModel.setSkipVOExtendsFields(properties
-							.replace(vo.getAttribute("skip-extends-fields")).toLowerCase().replaceAll("\\s+", "")
+							.replace(vo.getAttribute("skip-extends-fields")).toLowerCase(java.util.Locale.ROOT).replaceAll("\\s+", "")
 							.split("\\,"));
 				}
 			}
 			quickModel.setHasVO(true);
+		}
+		// 既无entity也无vo:任务能匹配到表但不会写任何文件,属于最隐蔽的零产物配置错误
+		if (!quickModel.isHasEntity() && !quickModel.isHasVO()) {
+			throw new IllegalArgumentException(Msg.get("任务缺少<entity>或<vo>配置:include=\"",
+					"Task has neither <entity> nor <vo>: include=\"")
+					+ quickvo.getAttribute("include")
+					+ Msg.get("\" 不会生成任何文件,请补充至少一个<entity>/<vo>或移除该任务!",
+							"\" would generate no files; add at least one <entity>/<vo> or remove the task!"));
 		}
 		return quickModel;
 	}
@@ -380,6 +415,7 @@ public class XmlConfigParser {
 		for (int i = 0; i < tables.getLength(); i++) {
 			Element table = (Element) tables.item(i);
 			String name = table.getAttribute("name");
+			validateTableRegex("primary-key/table@name", name);
 			String sequence = null;
 			// 默认为赋值模式
 			String strategy = "assign";
@@ -403,7 +439,7 @@ public class XmlConfigParser {
 			PrimaryKeyStrategy primaryKeyStrategy = new PrimaryKeyStrategy(name, strategy, sequence, generator);
 			// force没有必要
 			if (table.hasAttribute("force")) {
-				primaryKeyStrategy.setForce(Boolean.parseBoolean(table.getAttribute("force")));
+				primaryKeyStrategy.setForce(StringUtil.toBoolean(table.getAttribute("force"), false));
 			}
 			configModel.addPkGeneratorStrategy(primaryKeyStrategy);
 		}
@@ -420,10 +456,16 @@ public class XmlConfigParser {
 		for (int i = 0; i < jdbcTypes.getLength(); i++) {
 			Element type = (Element) jdbcTypes.item(i);
 			ColumnTypeMapping colTypeMapping = new ColumnTypeMapping();
+			// native-types缺失会落成空串键永不命中,java-type缺失会生成空类型字段无法编译,均解析期报错
+			String nativeTypes = type.getAttribute("native-types");
+			if (StringUtil.isBlank(nativeTypes)) {
+				throw new IllegalArgumentException(
+						Msg.get("<sql-type> 缺少native-types属性,无法匹配数据库类型!", "<sql-type> missing native-types attribute!"));
+			}
 			// 兼容老版本
-			colTypeMapping.putNativeTypes(type.getAttribute("native-types").split("\\,"));
+			colTypeMapping.putNativeTypes(nativeTypes.split("\\,"));
 			if (type.hasAttribute("table-field")) {
-				colTypeMapping.setTableField(type.getAttribute("table-field").toLowerCase());
+				colTypeMapping.setTableField(type.getAttribute("table-field").toLowerCase(java.util.Locale.ROOT));
 			}
 			if (type.hasAttribute("jdbc-type")) {
 				colTypeMapping.setJdbcType(type.getAttribute("jdbc-type"));
@@ -444,13 +486,16 @@ public class XmlConfigParser {
 				colTypeMapping.setScaleMax(range[1]);
 			}
 			// 对应的java类型(对常规类型进行容错性处理)
-			String javaType = canonicalJavaType(type.getAttribute("java-type"));
-			colTypeMapping.setJavaType(javaType);
-			if (javaType.indexOf(".") != -1) {
-				colTypeMapping.setResultType(javaType.substring(javaType.lastIndexOf(".") + 1));
-			} else {
-				colTypeMapping.setResultType(javaType);
+			String javaTypeAttr = type.getAttribute("java-type");
+			if (StringUtil.isBlank(javaTypeAttr)) {
+				throw new IllegalArgumentException(
+						Msg.get("<sql-type> 缺少java-type属性,无法生成字段类型!", "<sql-type> missing java-type attribute!"));
 			}
+			String javaType = canonicalJavaType(javaTypeAttr);
+			colTypeMapping.setJavaType(javaType);
+			// 结果类型取代码中的简单类型:泛型必须保留泛型参数(List<Float>可编译),
+			// 历史实现直接取最后一个'.'之后,遇到java.util.List<java.lang.Float>会截成"Float>"
+			colTypeMapping.setResultType(TypeMappingResolver.toResultType(javaType));
 			typeMapping.add(colTypeMapping);
 		}
 		return typeMapping;
@@ -501,7 +546,7 @@ public class XmlConfigParser {
 				CascadeModel cascade = new CascadeModel();
 				cascade.setTableName(cascadeElt.getAttribute("name"));
 				if (cascadeElt.hasAttribute("delete")) {
-					cascade.setDelete(Boolean.parseBoolean(cascadeElt.getAttribute("delete")));
+					cascade.setDelete(StringUtil.toBoolean(cascadeElt.getAttribute("delete"), false));
 				}
 				// lazy load 的特定sql,可以自行定义,如:enabled=1附加条件
 				if (cascadeElt.hasAttribute("load")) {
@@ -551,6 +596,11 @@ public class XmlConfigParser {
 			dbModel.setDriver(properties.replace(datasourceElt.getAttribute("driver")));
 			dbModel.setUsername(properties.replace(datasourceElt.getAttribute("username")));
 			dbModel.setPassword(properties.replace(datasourceElt.getAttribute("password")));
+			// 同名数据源后者覆盖前者会静默连到"另一个"库,属于极难排查的配置错误,直接失败
+			if (StringUtil.isNotBlank(name) && registry.contains(name)) {
+				throw new Exception(Msg.get("数据源name重复定义:[", "Duplicate datasource name: [") + name
+						+ Msg.get("],请保证<datasource name>唯一!", "], <datasource name> must be unique!"));
+			}
 			registry.register(name, dbModel);
 		}
 		return registry;
@@ -664,9 +714,10 @@ public class XmlConfigParser {
 		NodeList tables = ((Element) nodeList.item(0)).getElementsByTagName("table");
 		for (int i = 0; i < tables.getLength(); i++) {
 			Element tableElt = (Element) tables.item(i);
+			validateTableRegex("data-version/table@name", tableElt.getAttribute("name"));
 			configModel.addDataVersion(new org.sagacity.quickvo.model.DataVersionConfig(
 					tableElt.getAttribute("name"), tableElt.getAttribute("column"),
-					Boolean.parseBoolean(tableElt.getAttribute("start-date"))));
+					StringUtil.toBoolean(tableElt.getAttribute("start-date"), false)));
 		}
 	}
 
@@ -685,8 +736,8 @@ public class XmlConfigParser {
 				String[] imps = importsClass.split("\\;");
 				for (int i = 0; i < imps.length; i++) {
 					String imp = imps[i].trim();
-					// 剔除掉import
-					imps[i] = StringUtil.matches(imp, "(?i)import\\s+") ? imp.substring(6).trim() : imp;
+					// 剔除行首import前缀:锚定^避免find语义下"import"不在行首时substring硬编码偏移错切
+					imps[i] = imp.replaceFirst("(?i)^import\\s+", "").trim();
 				}
 				configModel.setDocApiImports(imps);
 			}
@@ -763,7 +814,7 @@ public class XmlConfigParser {
 	 * 关闭: none、false、off;其余原样透传(视为custom自定义模板)
 	 */
 	private static String normalizeApiDoc(String raw) {
-		String value = raw == null ? "none" : raw.trim().toLowerCase();
+		String value = raw == null ? "none" : raw.trim().toLowerCase(java.util.Locale.ROOT);
 		switch (value) {
 		case "swagger-v2":
 		case "v2":

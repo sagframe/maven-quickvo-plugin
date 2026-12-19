@@ -30,7 +30,7 @@ public final class Msg {
 		if (lang == null || lang.trim().isEmpty() || "auto".equalsIgnoreCase(lang.trim())) {
 			overrideLang = null;
 		} else {
-			overrideLang = lang.trim().toLowerCase();
+			overrideLang = lang.trim().toLowerCase(java.util.Locale.ROOT);
 		}
 	}
 

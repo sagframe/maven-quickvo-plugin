@@ -160,6 +160,14 @@ public class ConfigModel implements Serializable {
 	}
 
 	/**
+	 * 抽象类输出目录:abstractPath按子包语义配置(如base.entity),文件系统路径需把点转成分隔符;
+	 * 模板中的package声明仍使用{@link #getAbstractPath()}(点分包名)
+	 */
+	public String getAbstractPathDir() {
+		return abstractPath == null ? null : abstractPath.replace('.', java.io.File.separatorChar);
+	}
+
+	/**
 	 * @param abstractPath the abstractPath to set
 	 */
 	public void setAbstractPath(String abstractPath) {
@@ -174,7 +182,7 @@ public class ConfigModel implements Serializable {
 	}
 
 	/**
-	 * @param pkGeneratorStrategyMap the pkGeneratorStrategyMap to set
+	 * @param primaryKeyStrategy the primaryKeyStrategy to add
 	 */
 	public void addPkGeneratorStrategy(PrimaryKeyStrategy primaryKeyStrategy) {
 		this.pkGeneratorStrategyList.add(primaryKeyStrategy);
@@ -200,11 +208,11 @@ public class ConfigModel implements Serializable {
 	}
 
 	public void addBusinessId(BusinessIdConfig businessIdConfig) {
-		this.buisnessIdsMap.put(businessIdConfig.getTableName().toLowerCase(), businessIdConfig);
+		this.buisnessIdsMap.put(businessIdConfig.getTableName().toLowerCase(java.util.Locale.ROOT), businessIdConfig);
 	}
 
 	public BusinessIdConfig getBusinessId(String tableName) {
-		return this.buisnessIdsMap.get(tableName.toLowerCase());
+		return this.buisnessIdsMap.get(tableName.toLowerCase(java.util.Locale.ROOT));
 	}
 
 	public void addDataVersion(DataVersionConfig config) {

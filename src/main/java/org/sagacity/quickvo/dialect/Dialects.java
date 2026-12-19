@@ -32,6 +32,7 @@ public final class Dialects {
 		case HANA -> new HanaDialect(dbType);
 		case IMPALA -> new ImpalaDialect(dbType);
 		case DB2 -> new Db2Dialect(dbType);
+		case IOTDB -> new IoTDBDialect(dbType);
 		default -> new JdbcDialect(dbType);
 		};
 	}

@@ -67,10 +67,10 @@ public class ClickHouseDialect extends JdbcDialect {
 					colMeta.setColName(rs.getString("COLUMN_NAME"));
 					colMeta.setColRemark(org.sagacity.quickvo.utils.StringUtil.clearMistyChars(rs.getString("COMMENTS"),
 							" "));
-					if ("1".equals(rs.getString("PRIMARY_KEY"))) {
+					if (isTruthy(rs.getString("PRIMARY_KEY"))) {
 						colMeta.setIsPrimaryKey(true);
 					}
-					if ("1".equals(rs.getString("PARTITION_KEY"))) {
+					if (isTruthy(rs.getString("PARTITION_KEY"))) {
 						colMeta.setPartitionKey(true);
 					}
 					// CK计算列形态:ALIAS=虚拟(查询时计算),MATERIALIZED=物化(写入时计算)
@@ -185,6 +185,15 @@ public class ClickHouseDialect extends JdbcDialect {
 			// engine_full不可用则忽略参数
 		}
 		return "";
+	}
+
+	/**
+	 * system.columns的UInt8标记(is_in_primary_key/is_in_partition_key)以getString读取:
+	 * 驱动版本差异下可能渲染为"1"或"true",两种都接受,不得绑定单一字符串形态
+	 * (getPrimaryKeys已用is_in_primary_key=1数值比较,此处保持同等健壮性)
+	 */
+	private static boolean isTruthy(String flag) {
+		return "1".equals(flag) || "true".equalsIgnoreCase(flag);
 	}
 
 	/**

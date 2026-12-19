@@ -6,6 +6,7 @@ import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Properties;
+import java.util.logging.Logger;
 
 import org.sagacity.quickvo.utils.FileUtil;
 import org.sagacity.quickvo.utils.StringUtil;
@@ -21,6 +22,9 @@ import org.sagacity.quickvo.utils.Msg;
  * @author zhongxuchen
  */
 public class PropertyResolver {
+	/** 日志输出(循环引用/未解析占位符告警) */
+	private static final Logger logger = Logger.getLogger("sagacity.quickvo");
+
 	/** 全局实例标识,配合##{globa.identity}占位符使用 */
 	private static final String GLOBA_IDENTITY_NAME = "globa.identity";
 
@@ -61,28 +65,85 @@ public class PropertyResolver {
 		resolvePlaceholders();
 	}
 
+	/** 占位符解析最大轮次(有限轮次后停止,避免环形引用死循环) */
+	private static final int MAX_RESOLVE_ROUNDS = 10;
+
+	/** 单个属性值解析后的长度上限:环形膨胀时及时中止,避免10轮指数放大污染配置 */
+	private static final int MAX_RESOLVED_VALUE_LENGTH = 65536;
+
 	/**
 	 * 迭代解析常量值中的${}占位符至不动点:与属性定义顺序及HashMap迭代序无关
 	 * (历史实现在put时即解析,前向引用永不展开、嵌套值是否展开随迭代序漂移);
-	 * 循环引用(a=${b},b=${a})在有限轮次后停止,未命中键保留字面量
+	 * 循环引用(a=${b},b=${a})在有限轮次后停止,未命中键保留字面量。
+	 * 无论从"值不再变化"提前收敛还是跑满轮次,最后统一扫描残留${}并告警:
+	 * 历史实现只在跑满轮次时告警,循环/未定义恰好都在收敛分支提前返回,告警永不触发。
+	 * 跑满轮次仍未收敛的键(交叉增长环/触发长度上限冻结)回滚迭代前的用户原文,
+	 * 膨胀中间态比原文更难排查;收敛到稳定中间态的键(如部分展开后不再变化)保持不变
 	 */
 	private void resolvePlaceholders() {
-		for (int round = 0; round < 10; round++) {
+		// 迭代前快照原始值:跑满轮次仍在变化且残留占位符的键(交叉增长环/超深链)回滚用户原文
+		Map<String, String> originals = new HashMap<>(constantMap);
+		// 自引用且仍在变长的键:继续替换只会指数膨胀,跳过并交由收尾扫描告警
+		java.util.Set<String> selfExpanding = new java.util.HashSet<>();
+		// 最近一轮发生变更的键:提前收敛时为空,跑满轮次时即"仍在变化"的未收敛键
+		java.util.Set<String> lastRoundChanged = new java.util.HashSet<>();
+		for (int round = 0; round < MAX_RESOLVE_ROUNDS; round++) {
 			boolean changed = false;
+			lastRoundChanged.clear();
 			for (Map.Entry<String, String> entry : constantMap.entrySet()) {
+				String key = entry.getKey();
+				if (selfExpanding.contains(key)) {
+					continue;
+				}
 				String value = entry.getValue();
 				if (value == null || value.indexOf("${") < 0) {
 					continue;
 				}
 				String resolved = replace(value);
 				if (!resolved.equals(value)) {
+					// 替换后仍含自身占位符且长度增长(x=v${x}):停止膨胀,保留当前值
+					if (resolved.indexOf("${" + key + "}") >= 0 && resolved.length() > value.length()) {
+						selfExpanding.add(key);
+						continue;
+					}
+					if (resolved.length() > MAX_RESOLVED_VALUE_LENGTH) {
+						selfExpanding.add(key);
+						continue;
+					}
 					// entry.setValue非结构性变更,迭代中安全;replace()只读不动结构
 					entry.setValue(resolved);
+					lastRoundChanged.add(key);
 					changed = true;
 				}
 			}
 			if (!changed) {
-				return;
+				break;
+			}
+		}
+		// 自引用冻结只拦得住x=v${x}形态;交叉增长环(a=${b},b=v${a})的膨胀键替换后
+		// 含${a}不含${b},会绕过冻结逐轮翻倍。未收敛键分两类,统一回滚用户原文:
+		// 1)最后一轮仍在变化的(跑满轮次);2)被自引用/64K长度上限冻结的——冻结发生在
+		// 上一轮的膨胀中间态上(可达数十KB垃圾),同样不是用户可排查的原文
+		java.util.Set<String> nonConverged = new java.util.HashSet<>(selfExpanding);
+		nonConverged.addAll(lastRoundChanged);
+		for (String key : nonConverged) {
+			String value = constantMap.get(key);
+			if (value != null && value.indexOf("${") >= 0) {
+				constantMap.put(key, originals.get(key));
+			}
+		}
+		warnUnresolvedPlaceholders();
+	}
+
+	/** 统一扫描残留占位符:循环/自引用/未定义键/膨胀中止都在此告警,每个属性一行 */
+	private void warnUnresolvedPlaceholders() {
+		for (Map.Entry<String, String> entry : constantMap.entrySet()) {
+			String unresolved = entry.getValue();
+			if (unresolved != null && unresolved.indexOf("${") >= 0) {
+				logger.warning(Msg.get("属性占位符未能解析:属性[",
+						"Unresolved property placeholder: property [") + entry.getKey()
+						+ Msg.get("]的值仍含${...},请检查循环引用、自引用或未定义的属性键!",
+								"] still contains ${...}, check circular/self references or undefined property keys!"));
 			}
 		}
 	}
@@ -107,8 +168,12 @@ public class PropertyResolver {
 	 * 配置覆写(tasks等元素上的正式属性优先于property元素写法);null值忽略不覆写
 	 */
 	public void override(String key, String value) {
-		if (key != null && value != null && !value.trim().isEmpty()) {
-			constantMap.put(key, value.trim());
+		if (key != null && value != null) {
+			// 与其它配置属性一致,任务级属性(include-partition/fail-on-empty等)同样支持${}引用
+			String resolved = replace(value);
+			if (resolved != null && !resolved.trim().isEmpty()) {
+				constantMap.put(key, resolved.trim());
+			}
 		}
 	}
 
@@ -140,13 +205,13 @@ public class PropertyResolver {
 		return getKeyValue(key);
 	}
 
-	/** 布尔属性,未配置返回默认值 */
+	/** 布尔属性,未配置返回默认值;1/0/yes/no/on/off 等写法均支持,非法值报配置错误 */
 	public boolean boolValue(String key, boolean defaultValue) {
 		String value = getKeyValue(key);
 		if (StringUtil.isBlank(value)) {
 			return defaultValue;
 		}
-		return Boolean.parseBoolean(value);
+		return StringUtil.toBoolean(value, defaultValue);
 	}
 
 	/** 小数位最大长度(max.scale.length),未配置返回-1 */
@@ -193,8 +258,14 @@ public class PropertyResolver {
 				// Properties.load(InputStream)按规范以ISO-8859-1解码,UTF-8中文属性值会乱码;
 				// 按UTF-8读取(unixxx转义在Reader模式下同样生效),与YAML路径的UTF-8行为对齐
 				try (FileInputStream in = new FileInputStream(propFile);
-						java.io.InputStreamReader reader = new java.io.InputStreamReader(in,
-								java.nio.charset.StandardCharsets.UTF_8)) {
+						java.io.InputStreamReader isr = new java.io.InputStreamReader(in,
+								java.nio.charset.StandardCharsets.UTF_8);
+						java.io.PushbackReader reader = new java.io.PushbackReader(isr)) {
+					// Windows记事本"UTF-8 with BOM":load(Reader)不剥U+FEFF,首个key会带BOM前缀静默失效
+					int first = reader.read();
+					if (first != 0xFEFF && first != -1) {
+						reader.unread(first);
+					}
 					props.load(reader);
 				}
 				for (String key : props.stringPropertyNames()) {

@@ -7,6 +7,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.logging.Logger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 import javax.lang.model.SourceVersion;
 
@@ -50,7 +52,7 @@ public class TableProcessor {
 		Set<String> colsSet = new HashSet<>();
 		boolean hasPartitionKey = false;
 		for (TableColumnMeta colMeta : cols) {
-			String tableField = tableName.concat(".").concat(colMeta.getColName()).toLowerCase();
+			String tableField = tableName.concat(".").concat(colMeta.getColName()).toLowerCase(java.util.Locale.ROOT);
 			QuickColMeta quickColMeta = new QuickColMeta();
 			quickColMeta.setColRemark(colMeta.getColRemark());
 			quickColMeta.setAssistPartition(colMeta.isAssistPartition());
@@ -61,16 +63,18 @@ public class TableProcessor {
 				}
 			}
 			// 判断是否存在重复字段(多schema隔离失效的典型症状)
-			if (colsSet.contains(colMeta.getColName().toLowerCase())) {
+			if (colsSet.contains(colMeta.getColName().toLowerCase(java.util.Locale.ROOT))) {
 				context.addError(Msg.get("表:", "Table: ") + tableName
 						+ Msg.get(" 存在重复字段:", " has duplicate column: ") + colMeta.getColName());
-			} else {
-				colsSet.add(colMeta.getColName().toLowerCase());
+				// 重复列继续参与生成会产出同名Java字段(无法编译)并覆盖既有正确文件,
+				// 故跳过该列:错误仍保留,构建最终失败,但不会写出不可编译的产物
+				continue;
 			}
+			colsSet.add(colMeta.getColName().toLowerCase(java.util.Locale.ROOT));
 			// 原始数据类型归一后输出在vo字段上,便于开发者调整
 			String jdbcType = TypeMappingResolver.normalizeNativeType(colMeta.getTypeName());
 			quickColMeta.setColType(jdbcType);
-			String sqlType = jdbcType.toLowerCase();
+			String sqlType = jdbcType.toLowerCase(java.util.Locale.ROOT);
 			quickColMeta.setDataType(TypeMappingResolver.toJdbcType(jdbcType, dbType));
 			// 未知原生类型:模板对非数字dataType拼JdbcTypes.<名称>,未知名称产出无法解析的常量
 			// 导致生成物编译失败;兜底Types.OTHER并告警(DDL同步的OTHER分支按nativeType还原列类型)
@@ -123,14 +127,23 @@ public class TableProcessor {
 			}
 			// 额外数据类型匹配,匹配以最后一个设置为准
 			matchedTypeMapping = TypeMappingResolver.matchCustomMapping(typeMapping, tableField, sqlType,
+					colMeta.getTypeName() == null ? null : colMeta.getTypeName().trim().toLowerCase(java.util.Locale.ROOT),
 					colMeta.getPrecision(), colMeta.getScale(), maxScale);
 			if (matchedTypeMapping != null) {
 				if (null != matchedTypeMapping.getJdbcType()) {
 					quickColMeta.setDataType(matchedTypeMapping.getJdbcType());
+					// 配置的jdbc-type同样要校验:模板对非数字值拼JdbcTypes.<名称>,非法名称会产出无法编译的产物
+					if (!TypeMappingResolver.isKnownJdbcType(quickColMeta.getDataType())) {
+						logger.warning(Msg.get("字段:[", "Column: [") + colMeta.getColName()
+								+ Msg.get("]配置的jdbc-type:[", "] configured jdbc-type: [")
+								+ matchedTypeMapping.getJdbcType()
+								+ Msg.get("]不是合法的JDBC类型名,兜底为Types.OTHER!", "] is not a valid JDBC type name, falling back to Types.OTHER!"));
+						quickColMeta.setDataType(String.valueOf(java.sql.Types.OTHER));
+					}
 				}
 				quickColMeta.setResultType(matchedTypeMapping.getResultType());
-				// 规避数组类型
-				importType = matchedTypeMapping.getJavaType().replaceAll("\\[", "").replaceAll("\\]", "").trim();
+				// import用原始类型:剥离泛型参数/数组维度,避免产出"import java.util.List<java.lang.String>;"
+				importType = TypeMappingResolver.toImportType(matchedTypeMapping.getJavaType());
 			}
 			// 存在外键,则设置对应外键表和对应字段
 			if (fks != null && !fks.isEmpty()) {
@@ -167,10 +180,16 @@ public class TableProcessor {
 			}
 			// 增加类引入类型对象(java-type自身的import与import-types补充导入并存,不再互斥)
 			if (importType != null) {
-				if (importType.indexOf(".") != -1 && !impList.contains(importType)) {
+				String simpleType = importType.substring(importType.lastIndexOf('.') + 1);
+				// import-types显式指定了其它包的List时,以显式配置为准,不能再追加java-type自带的java.util.List
+				boolean otherListImport = "List".equalsIgnoreCase(simpleType) && hasListImportInSpec(
+						matchedTypeMapping == null ? null : matchedTypeMapping.getImportTypes());
+				if (importType.indexOf(".") != -1 && !impList.contains(importType) && !otherListImport) {
 					impList.add(importType);
 				}
-				if (importType.toLowerCase().startsWith("list<") && !impList.contains("java.util.List")) {
+				// 与历史行为对齐:简单类型List(如java-type="List<Float>")补java.util.List;
+				// 已引入其它包的List(含import-types显式指定)时不再追加,避免同名import冲突
+				if ("List".equalsIgnoreCase(simpleType) && !hasListImport(impList) && !otherListImport) {
 					impList.add("java.util.List");
 				}
 			}
@@ -179,6 +198,30 @@ public class TableProcessor {
 					if (!impList.contains(imp.trim())) {
 						impList.add(imp.trim());
 					}
+				}
+			}
+			// 泛型实参里的全限定类型(如 java.util.List<java.math.BigDecimal> 的 BigDecimal)
+			// 也必须import;仅取最外层类型会让生成字段 List<BigDecimal> 因缺import无法编译
+			if (matchedTypeMapping != null) {
+				java.util.Set<String> explicitSimpleNames = new java.util.HashSet<>();
+				if (StringUtil.isNotBlank(matchedTypeMapping.getImportTypes())) {
+					for (String imp : matchedTypeMapping.getImportTypes().split("\\,")) {
+						String trimmed = imp.trim();
+						if (!trimmed.isEmpty()) {
+							explicitSimpleNames.add(trimmed.substring(trimmed.lastIndexOf('.') + 1));
+						}
+					}
+				}
+				for (String candidate : TypeMappingResolver.toImportTypes(matchedTypeMapping.getJavaType())) {
+					if (candidate.equals(importType)) {
+						continue;
+					}
+					String simpleName = candidate.substring(candidate.lastIndexOf('.') + 1);
+					// import-types显式指定了同名类型时以显式配置为准,避免同名import冲突
+					if (explicitSimpleNames.contains(simpleName) || impList.contains(candidate)) {
+						continue;
+					}
+					impList.add(candidate);
 				}
 			}
 			if (hasApiDoc && StringUtil.isNotBlank(configModel.getDocApiFieldTemplate())) {
@@ -192,10 +235,10 @@ public class TableProcessor {
 						configModel.getDocApiFieldTemplate());
 				quickColMeta.setApiDocContent(apiDoc);
 			}
-			if (isSkipField(quickModel.getSkipEntityExtendsFields(), quickColMeta.getColJavaName().toLowerCase())) {
+			if (isSkipField(quickModel.getSkipEntityExtendsFields(), quickColMeta.getColJavaName().toLowerCase(java.util.Locale.ROOT))) {
 				quickColMeta.setSkipEntity(true);
 			}
-			if (isSkipField(quickModel.getSkipVOExtendsFields(), quickColMeta.getColJavaName().toLowerCase())) {
+			if (isSkipField(quickModel.getSkipVOExtendsFields(), quickColMeta.getColJavaName().toLowerCase(java.util.Locale.ROOT))) {
 				quickColMeta.setSkipVO(true);
 			}
 			quickColMetas.add(quickColMeta);
@@ -242,6 +285,48 @@ public class TableProcessor {
 			}
 		}
 		return pkCnt;
+	}
+
+	/** 分区表达式里的SQL关键字/结构词,不能当列名回标 */
+	private static final Set<String> PARTITION_EXPRESSION_WORDS = Set.of("RANGE", "LIST", "HASH", "KEY", "COLUMNS",
+			"PARTITION", "SUBPARTITION", "VALUES", "LESS", "THAN", "MAXVALUE", "MINVALUE", "INTERVAL", "STARTING",
+			"ENDING", "EXCLUSIVE", "INCLUSIVE", "OTHERS", "AUTO", "BY");
+
+	private static final Pattern PARTITION_EXPRESSION_TOKEN = Pattern
+			.compile("`?([0-9A-Za-z_$\\u4e00-\\u9fa5]+)`?");
+
+	/**
+	 * 按分区表达式回标分区键列(供元数据未提供分区键标记的库兜底):
+	 * 跳过函数名(后跟括号)与RANGE/LIST/PARTITION等结构词,避免把表达式中的
+	 * 关键字误标成同名列(如 PG 表达式 RANGE (id) 把名为 range 的普通列标成分区键)
+	 */
+	public static void markPartitionKeysByExpression(String expression, List<QuickColMeta> colList) {
+		if (StringUtil.isBlank(expression) || colList == null || colList.isEmpty()) {
+			return;
+		}
+		// 先剔除单引号字符串字面量(含''转义):LIST分区VALUES IN ('active')的值不是列名,
+		// 恰好存在同名列时会被误标partitionKey,若该列还是主键会被误剔@Id
+		String expr = expression.replaceAll("'(?:[^']|'')*'", "''");
+		Matcher matcher = PARTITION_EXPRESSION_TOKEN.matcher(expr);
+		while (matcher.find()) {
+			String token = matcher.group(1);
+			int next = matcher.end();
+			while (next < expr.length() && Character.isWhitespace(expr.charAt(next))) {
+				next++;
+			}
+			// 函数名(如TO_DAYS(...))不是列
+			if (next < expr.length() && expr.charAt(next) == '(') {
+				continue;
+			}
+			if (PARTITION_EXPRESSION_WORDS.contains(token.toUpperCase(java.util.Locale.ROOT))) {
+				continue;
+			}
+			for (QuickColMeta col : colList) {
+				if (col.getColName() != null && col.getColName().equalsIgnoreCase(token)) {
+					col.setPartitionKey(true);
+				}
+			}
+		}
 	}
 
 	/** 非空字段数量 */
@@ -318,6 +403,43 @@ public class TableProcessor {
 	}
 
 	/**
+	 * 校验表名/模板派生出的类名与包名:表名含数字开头、连字符、空格等形态时,生成的
+	 * "public class 2024Report" 无法编译;提前在生成阶段报错并指明表与目标类名,
+	 * 而不是等到使用方 mvn compile 才失败。
+	 *
+	 * @param layer 实体/视图层标识(entity/vo)
+	 * @return 类名与包名均合法时返回true
+	 */
+	public static boolean validateGeneratedType(QuickVoContext context, String tableName, String layer,
+			String className, String packageName) {
+		boolean valid = true;
+		if (!isValidJavaTypeName(className)) {
+			context.addError(Msg.get("表:", "Table: ") + tableName + Msg.get(" 生成的", " generated ") + layer
+					+ Msg.get("类名[", " class name [") + className
+					+ Msg.get("]不是合法的Java类名,请调整表名、substr或name模板!",
+							"] is not a valid Java class name; adjust the table name, substr or name template!"));
+			valid = false;
+		}
+		if (!isValidJavaPackageName(packageName)) {
+			context.addError(Msg.get("表:", "Table: ") + tableName + Msg.get(" 生成的", " generated ") + layer
+					+ Msg.get("包名[", " package [") + packageName
+					+ Msg.get("]不是合法的Java包名,请检查package配置!", "] is not a valid Java package name; check the package config!"));
+			valid = false;
+		}
+		return valid;
+	}
+
+	/** 合法Java类型名(标识符且非关键字,null/空白/关键字均非法) */
+	public static boolean isValidJavaTypeName(String name) {
+		return StringUtil.isNotBlank(name) && SourceVersion.isIdentifier(name) && !SourceVersion.isKeyword(name);
+	}
+
+	/** 合法Java包名(点分标识符序列) */
+	public static boolean isValidJavaPackageName(String packageName) {
+		return StringUtil.isNotBlank(packageName) && SourceVersion.isName(packageName);
+	}
+
+	/**
 	 * 与模板?uncap_first一致的键算法:仅对首字符做Character.toLowerCase。
 	 * 不能用StringUtil.firstToLowerCase:U+0130(İ)等字符的字符串级小写会映射为多字符
 	 * (İ→i+组合点),导致校验键与实际生成物不一致(同表另有同名列时漏报重复)
@@ -329,6 +451,29 @@ public class TableProcessor {
 		char first = name.charAt(0);
 		char lowered = Character.toLowerCase(first);
 		return lowered == first ? name : lowered + name.substring(1);
+	}
+
+	/** 是否已引入某个List(任何包):避免简单类型List再追加java.util.List造成同名import冲突 */
+	private static boolean hasListImport(List<String> impList) {
+		for (String imp : impList) {
+			if (imp != null && imp.endsWith(".List")) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** import-types配置中是否显式指定了某个List(如com.foo.List) */
+	private static boolean hasListImportInSpec(String importTypes) {
+		if (StringUtil.isBlank(importTypes)) {
+			return false;
+		}
+		for (String imp : importTypes.split("\\,")) {
+			if (imp.trim().endsWith(".List")) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static boolean isSkipField(String[] skipFields, String fieldName) {

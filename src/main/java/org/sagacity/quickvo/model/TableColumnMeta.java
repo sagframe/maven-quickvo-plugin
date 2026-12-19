@@ -133,8 +133,23 @@ public class TableColumnMeta implements java.io.Serializable {
 	}
 
 	public void setTypeName(String typeName) {
-		if (typeName.toLowerCase().startsWith("nullable(") && typeName.endsWith(")")) {
-			typeName = typeName.substring(9, typeName.length() - 1).trim();
+		// 部分驱动/衍生库对未知类型返回null TYPE_NAME,下游按空类型兜底处理而非NPE
+		if (typeName == null) {
+			this.typeName = null;
+			return;
+		}
+		// clickhouse包装类型须循环解包再剥精度:LowCardinality(Nullable(UInt64))、
+		// Nullable(LowCardinality(String))两种嵌套顺序都要还原到最内层类型
+		String lowerType = typeName.toLowerCase(java.util.Locale.ROOT);
+		while (typeName.endsWith(")")) {
+			if (lowerType.startsWith("lowcardinality(")) {
+				typeName = typeName.substring("lowcardinality(".length(), typeName.length() - 1).trim();
+			} else if (lowerType.startsWith("nullable(")) {
+				typeName = typeName.substring("nullable(".length(), typeName.length() - 1).trim();
+			} else {
+				break;
+			}
+			lowerType = typeName.toLowerCase(java.util.Locale.ROOT);
 		}
 		if (typeName.contains("(") && typeName.endsWith(")")) {
 			typeName = typeName.substring(0, typeName.indexOf("(")).trim();

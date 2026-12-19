@@ -54,6 +54,9 @@ public class CascadeResolverTest {
 				List.of(orderCascade, cascade("QUICKVO_TRADE", null)));
 		assertEquals(0, byTable(quickVO, "QUICKVO_ORDER").getDeleteRule());
 		assertEquals(1, byTable(quickVO, "QUICKVO_TRADE").getDeleteRule());
+		// 未显式配置delete的条目(false/true均来自外键推导)不带显式标记
+		assertEquals(false, byTable(quickVO, "QUICKVO_ORDER").isDeleteRuleExplicit());
+		assertEquals(false, byTable(quickVO, "QUICKVO_TRADE").isDeleteRuleExplicit());
 		// cascade条目的其它配置(load)仍正常生效
 		assertEquals("STATUS=1", byTable(quickVO, "QUICKVO_ORDER").getLoad());
 	}
@@ -70,6 +73,9 @@ public class CascadeResolverTest {
 		assertEquals(1, byTable(quickVO, "QUICKVO_ORDER").getDeleteRule());
 		// 配置显式delete=false:CASCADE外键也不级联删除
 		assertEquals(0, byTable(quickVO, "QUICKVO_TRADE").getDeleteRule());
+		// 显式配置要标记出来,模板才能写回delete=false供下次重生成继续继承
+		assertEquals(true, byTable(quickVO, "QUICKVO_ORDER").isDeleteRuleExplicit());
+		assertEquals(true, byTable(quickVO, "QUICKVO_TRADE").isDeleteRuleExplicit());
 	}
 
 	@Test
@@ -87,6 +93,33 @@ public class CascadeResolverTest {
 		QuickVO quickVO = new QuickVO();
 		CascadeResolver.processExportTables(quickVO, exportKeys, quickModel(), null);
 		assertEquals(0, byTable(quickVO, "QUICKVO_ORDER").getDeleteRule());
+	}
+
+	@Test
+	public void childClassNameShouldStripUnderscoreSubstr() {
+		// 级联子表类名与实体命名规则一致:SAG_ 前缀必须在原始表名上剥离
+		QuickModel quickModel = quickModel();
+		quickModel.setEntitySubstr("SAG_");
+		List<TableConstractModel> exportKeys = new ArrayList<>();
+		exportKeys.add(exportKey("SAG_STAFF_LOG", java.sql.DatabaseMetaData.importedKeyRestrict));
+		QuickVO quickVO = new QuickVO();
+		CascadeResolver.processExportTables(quickVO, exportKeys, quickModel, null);
+		assertEquals("StaffLog", byTable(quickVO, "SAG_STAFF_LOG").getPkRefTableJavaName());
+	}
+
+	@Test
+	public void exportTablesShouldBeFilteredByTaskMatchedTables() {
+		// 子集生成:子表不在本任务include范围时,其实体类不会被本任务生成,
+		// 若仍输出@OneToMany会import不存在的类;默认只保留本任务匹配到的子表
+		List<TableConstractModel> exportKeys = new ArrayList<>();
+		exportKeys.add(exportKey("QUICKVO_ORDER", java.sql.DatabaseMetaData.importedKeyCascade));
+		exportKeys.add(exportKey("QUICKVO_LOG", java.sql.DatabaseMetaData.importedKeyCascade));
+		List<TableConstractModel> filtered = CascadeResolver.filterExportTablesByMatched(exportKeys,
+				java.util.Set.of("quickvo_order"));
+		assertEquals(1, filtered.size());
+		assertEquals("QUICKVO_ORDER", filtered.get(0).getPkRefTableName());
+		// matchedTables为null表示不过滤(兼容历史行为)
+		assertEquals(2, CascadeResolver.filterExportTablesByMatched(exportKeys, null).size());
 	}
 
 	private static TableConstractModel exportKey(String refTable, int deleteRule) {
@@ -120,5 +153,19 @@ public class CascadeResolverTest {
 			}
 		}
 		throw new AssertionError("export table not found: " + refTable);
+	}
+
+	@Test
+	public void nullRefTableShouldBeSkippedWithoutNpe() {
+		// 个别驱动getExportedKeys返回空PKTABLE_NAME(include-external=true时不过滤):
+		// null条目无法构造OneToMany,须跳过而非NPE中断任务
+		List<TableConstractModel> exportKeys = new ArrayList<>();
+		exportKeys.add(exportKey(null, java.sql.DatabaseMetaData.importedKeyRestrict));
+		exportKeys.add(exportKey("QUICKVO_ORDER", java.sql.DatabaseMetaData.importedKeyRestrict));
+		QuickVO quickVO = new QuickVO();
+		CascadeResolver.processExportTables(quickVO, exportKeys, quickModel(),
+				List.of(cascade("QUICKVO_ORDER", null)));
+		assertEquals(1, quickVO.getExportTables().size());
+		assertEquals("QUICKVO_ORDER", byTable(quickVO, "QUICKVO_ORDER").getPkRefTableName());
 	}
 }

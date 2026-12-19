@@ -1,8 +1,10 @@
 package org.sagacity.quickvo.datasource;
 
 import org.sagacity.quickvo.typemapping.DefaultTypeMappings;
+import org.sagacity.quickvo.typemapping.IoTDBTypeMappings;
 import org.sagacity.quickvo.typemapping.OracleTypeMappings;
 import org.sagacity.quickvo.typemapping.PostgresTypeMappings;
+import org.sagacity.quickvo.typemapping.SqlServerTypeMappings;
 import org.sagacity.quickvo.utils.StringUtil;
 
 /**
@@ -15,7 +17,7 @@ import org.sagacity.quickvo.utils.StringUtil;
 public enum DbType {
 	UNDEFINE, ORACLE, ORACLE11, DB2, SQLSERVER, MYSQL, MYSQL57, POSTGRESQL, POSTGRESQL14, CLICKHOUSE, GAUSSDB,
 	SQLITE, TIDB, OCEANBASE, DM, KINGBASE, MONGO, ES, TDENGINE, IMPALA, H2, OSCAR, MOGDB, VASTBASE, OPENGAUSS, HANA,
-	STARDB, HIGHGO;
+		STARDB, HIGHGO, IOTDB;
 
 	/** JDBC URL schema段→数据库类型特征映射(借鉴sqltoy DataSourceUtils,URL特征优先于产品名) */
 	private static final java.util.Map<String, DbType> URL_SCHEMA_TYPE = new java.util.HashMap<>();
@@ -48,6 +50,9 @@ public enum DbType {
 		URL_SCHEMA_TYPE.put("impala", IMPALA);
 		// 瀚高官方驱动URL形态jdbc:highgo://(产品名伪装PostgreSQL,仅URL特征可识别)
 		URL_SCHEMA_TYPE.put("highgo", HIGHGO);
+		// IoTDB 树模型与表模型共用 jdbc:iotdb: 前缀,仅 sql_dialect=table 的 URL 走表模型;
+		// 未带参数或 tree 模式不识别,避免把不支持的树模型交给表模型方言。
+		URL_SCHEMA_TYPE.put("iotdb", IOTDB);
 	}
 
 	/**
@@ -69,7 +74,7 @@ public enum DbType {
 	 * 大量衍生库的getDatabaseProductName()误报母产品(openGauss 5.0实测上报PostgreSQL、
 	 * 达梦compatibleMode=oracle时伪装Oracle、OceanBase/StarRocks上报MySQL),
 	 * 而JDBC URL的schema段由驱动忠实保留;URL未命中走产品名链。
-	 * 版本折叠规则:oracle<=11为ORACLE11,mysql<=5为MYSQL57,postgresql<15为POSTGRESQL14(POSTGRESQL默认代表15+),greenplum按POSTGRESQL。
+	 * 版本折叠规则:oracle&lt;=11为ORACLE11,mysql&lt;=5为MYSQL57,postgresql&lt;15为POSTGRESQL14(POSTGRESQL默认代表15+),greenplum按POSTGRESQL。
 	 */
 	public static DbType resolve(String url, String productName, int majorVersion) {
 		// URL schema特征优先(命中后仍执行版本折叠)
@@ -77,10 +82,40 @@ public enum DbType {
 		if (schema != null) {
 			DbType urlType = URL_SCHEMA_TYPE.get(schema);
 			if (urlType != null) {
+				if (urlType == IOTDB) {
+					return isIotdbTableUrl(url) ? IOTDB : UNDEFINE;
+				}
 				return foldVersion(urlType, majorVersion);
 			}
 		}
 		return foldVersion(resolve(productName, majorVersion), majorVersion);
+	}
+
+	/**
+	 * 只有 JDBC URL 查询参数 sql_dialect=table 才代表 IoTDB 2.0 table model;
+	 * 产品名 IoTDB 无法区分 tree/table 两种语义,不单独作为识别依据。
+	 */
+	private static boolean isIotdbTableUrl(String url) {
+		if (url == null) {
+			return false;
+		}
+		int queryStart = url.indexOf('?');
+		if (queryStart < 0) {
+			return false;
+		}
+		String query = url.substring(queryStart + 1);
+		int hashStart = query.indexOf('#');
+		if (hashStart >= 0) {
+			query = query.substring(0, hashStart);
+		}
+		for (String part : query.split("&")) {
+			int eq = part.indexOf('=');
+			if (eq > 0 && "sql_dialect".equalsIgnoreCase(part.substring(0, eq).trim())
+					&& "table".equalsIgnoreCase(part.substring(eq + 1).trim())) {
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/** 版本差异折叠(oracle/mysql/pg三族),非版本敏感类型原样返回 */
@@ -99,7 +134,7 @@ public enum DbType {
 
 	/**
 	 * 依据jdbc产品名和主版本号识别数据库类型(不含URL特征,优先使用resolve(url,productName,majorVersion));
-	 * 版本区分规则:oracle<=11为ORACLE11,mysql<=5为MYSQL57,postgresql<15为POSTGRESQL14(POSTGRESQL默认代表15+),greenplum按POSTGRESQL处理。
+	 * 版本区分规则:oracle&lt;=11为ORACLE11,mysql&lt;=5为MYSQL57,postgresql&lt;15为POSTGRESQL14(POSTGRESQL默认代表15+),greenplum按POSTGRESQL处理。
 	 */
 	public static DbType resolve(String productName, int majorVersion) {
 		if (productName == null) {
@@ -194,7 +229,7 @@ public enum DbType {
 		case ORACLE11 -> "oracle";
 		case MYSQL57 -> "mysql";
 		case POSTGRESQL14 -> "postgresql";
-		default -> name().toLowerCase();
+		default -> name().toLowerCase(java.util.Locale.ROOT);
 		};
 	}
 
@@ -229,23 +264,36 @@ public enum DbType {
 
 	/** 默认native类型->jdbc类型映射表 */
 	public String[][] jdbcTypeAry() {
+		if (this == IOTDB) {
+			return IoTDBTypeMappings.jdbcAry;
+		}
 		if (isPgFamilyTypeMapping()) {
 			return PostgresTypeMappings.jdbcAry;
 		}
 		if (isOracleFamily()) {
 			return OracleTypeMappings.jdbcAry;
 		}
+		if (this == SQLSERVER) {
+			return SqlServerTypeMappings.jdbcAry;
+		}
 		return DefaultTypeMappings.jdbcAry;
 	}
 
 	/** 默认native类型->java类型映射表 */
 	public String[][] jdbcTypeMapping() {
+		if (this == IOTDB) {
+			return IoTDBTypeMappings.jdbcTypeMapping;
+		}
 		if (isPgFamilyTypeMapping()) {
 			return PostgresTypeMappings.jdbcTypeMapping;
 		}
 		if (isOracleFamily()) {
 			// oracle基于DefaultTypeMappings派生,差异项:DATE含时分秒映射LocalDateTime
 			return OracleTypeMappings.jdbcTypeMapping;
+		}
+		if (this == SQLSERVER) {
+			// sqlserver基于DefaultTypeMappings派生,差异项:float为8字节双精度映射Double
+			return SqlServerTypeMappings.jdbcTypeMapping;
 		}
 		return DefaultTypeMappings.jdbcTypeMapping;
 	}

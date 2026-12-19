@@ -89,4 +89,14 @@ public class ExtraAnnotationsParserTest {
 				new java.util.ArrayList<>());
 		assertEquals(PrimaryKeyResolver.PK_ULID_GENERATOR, col.getGenerator());
 	}
+
+	@Test
+	public void duplicateFieldAnnotationEntriesShouldBeMerged() {
+		ExtraAnnotationConfig extra = new ExtraAnnotationConfig();
+		extra.addFieldAnnotation("STATUS", "@Deprecated");
+		extra.addFieldAnnotation("status", "@SuppressWarnings(\"rawtypes\")");
+		String annotations = extra.getFieldAnnotations().get("status");
+		assertTrue(annotations.contains("@Deprecated"), annotations);
+		assertTrue(annotations.contains("@SuppressWarnings(\"rawtypes\")"), annotations);
+	}
 }

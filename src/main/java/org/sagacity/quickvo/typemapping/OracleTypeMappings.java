@@ -27,7 +27,7 @@ public class OracleTypeMappings {
 
 	public static final String[][] jdbcAry = { { "REAL", "REAL" }, { "YEAR", "DATE" }, { "DateTime", "DATE" },
 			{ "Int", "INTEGER" }, { "Int2", "INTEGER" }, { "_Int2", "ARRAY" }, { "Int4", "INTEGER" },
-			{ "_Int4", "ARRAY" }, { "Int8", "INTEGER" }, { "_Int8", "ARRAY" }, { "SMALLINT", "SMALLINT" }, { "SHORT", "SMALLINT" }, { "FLOAT", "FLOAT" }, { "DOUBLE", "DOUBLE" }, { "BIGDECIMAL", "DECIMAL" }, { "BINARY_INTEGER", "INTEGER" }, { "SHORT", "SMALLINT" },
+			{ "_Int4", "ARRAY" }, { "Int8", "INTEGER" }, { "_Int8", "ARRAY" }, { "SMALLINT", "SMALLINT" }, { "SHORT", "SMALLINT" }, { "FLOAT", "FLOAT" }, { "DOUBLE", "DOUBLE" }, { "BIGDECIMAL", "DECIMAL" }, { "BINARY_INTEGER", "INTEGER" },
 			{ "LARGEINT", "BIGINT" }, { "MEDIUMINT", "INTEGER", "" }, { "Int16", "INTEGER" }, { "Int32", "INTEGER" },
 			{ "Int64", "BIGINT" }, { "SERIAL8", "BIGINT" }, { "BINARY_BIGINT", "BIGINT" }, { "Int128", "BIGINT" }, { "Int256", "BIGINT" }, { "UInt128", "BIGINT" }, { "UInt256", "BIGINT" }, { "SERIAL", "INTEGER", "" }, { "BIGSERIAL", "BIGINT" },
 		{ "Enum8", "INTEGER" }, { "Enum16", "INTEGER" }, { "UInt8", "INTEGER" }, { "UInt16", "INTEGER" },
@@ -63,8 +63,10 @@ public class OracleTypeMappings {
 			// 与Default对齐的补充条目
 			{ "DATE32", "DATE" }, { "DATETIME2", "TIMESTAMP" }, { "SMALLDATETIME", "TIMESTAMP" },
 			{ "DATETIME64", "DATE" }, { "UUID", "VARCHAR" },
-			{ "GEOMETRY", "GEOMETRY" }, { "GEOGRAPHY", "GEOMETRY" }, { "POINT", "GEOMETRY" },
+			{ "GEOGRAPHY", "GEOMETRY" }, { "POINT", "GEOMETRY" },
 			{ "LINESTRING", "GEOMETRY" }, { "POLYGON", "GEOMETRY" }, { "MULTIPOINT", "GEOMETRY" },
 			{ "MULTILINESTRING", "GEOMETRY" }, { "MULTIPOLYGON", "GEOMETRY" },
-			{ "GEOMETRYCOLLECTION", "GEOMETRY" } };
+			{ "GEOMETRYCOLLECTION", "GEOMETRY" },
+			// 标准SQL长类型名(H2等驱动上报,与DefaultTypeMappings保持一致)
+			{ "DOUBLE PRECISION", "DOUBLE" }, { "BINARY LARGE OBJECT", "BLOB" }, { "CHARACTER LARGE OBJECT", "CLOB" } };
 }

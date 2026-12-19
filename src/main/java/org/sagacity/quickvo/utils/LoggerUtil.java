@@ -48,7 +48,10 @@ public class LoggerUtil {
 					Path dir = baseDir == null ? Path.of(System.getProperty("user.dir")) : baseDir;
 					// FileHandler不会自动创建父目录
 					java.nio.file.Files.createDirectories(dir);
-					FileHandler handler = new FileHandler(FileUtil.linkPath(dir.toString(), "quickvo.log"), true);
+					// FileHandler把路径当pattern解析:%t/%h等占位符会重定向文件,非法%序列直接抛异常;
+					// 路径中的%转义为%%保持字面量
+					FileHandler handler = new FileHandler(
+							FileUtil.linkPath(dir.toString(), "quickvo.log").replace("%", "%%"), true);
 					try {
 						handler.setEncoding(resolveEncoding());
 					} catch (Exception encodeFail) {

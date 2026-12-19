@@ -141,10 +141,115 @@ public class ClassFileWriterTest {
 	}
 
 	@Test
+	public void mergeRegionShouldDetectWhitespaceInsideContent() {
+		// 空格属于注释/defaultValue 字面量内容:改动必须写盘,不能被"空白差异视为无变化"吞掉
+		String begin = ClassFileWriter.FIELDS_BEGIN;
+		String end = ClassFileWriter.FIELDS_END;
+		String oldContent = "class B {\n" + begin + "\n@Column(comment=\"order  table\")\n" + end + "\n}";
+		String newContent = "class B {\n" + begin + "\n@Column(comment=\"order table\")\n" + end + "\n}";
+		ChangeModel result = writer.mergeRegion(newContent, oldContent, begin, end, "B.java");
+		assertTrue(result.isModified());
+		assertTrue(result.getResult().contains("order table"));
+	}
+
+	@Test
+	public void mergeClassAnnotationsShouldKeepHandAnnotationsOutsideManagedRegion() {
+		// 老项目升级:模板不会重新生成的手工类注解必须保留,且不能落在自动管理区内(否则下次被覆盖)
+		String head = "package a;\r\n/**\r\n * 类说明\r\n */\r\n";
+		String tail = "public class A implements Serializable {\r\n}";
+		String oldContent = head + "@SqlToyEntity\r\n@Entity(tableName=\"t\")\r\n@Indexes(indexes={@Index(name=\"OLD\")})\r\n@SuppressWarnings(\"serial\")\r\n"
+				+ tail;
+		String newContent = head + ClassFileWriter.CLASS_ANNOTATIONS_BEGIN
+				+ "\r\n@SqlToyEntity\r\n@Entity(tableName=\"t\")\r\n" + ClassFileWriter.CLASS_ANNOTATIONS_END + "\r\n"
+				+ tail;
+		ChangeModel result = writer.mergeClassAnnotations(newContent, oldContent, "A.java");
+		assertTrue(result.isModified());
+		String merged = result.getResult();
+		assertTrue(merged.contains("@SuppressWarnings(\"serial\")"));
+		int regionEnd = merged.indexOf(ClassFileWriter.CLASS_ANNOTATIONS_END);
+		int handAnnotation = merged.indexOf("@SuppressWarnings");
+		int classDecl = merged.indexOf("public class A");
+		assertTrue(handAnnotation > regionEnd && handAnnotation < classDecl);
+		// 模板/数据库生成注解按新内容为准:表上已无索引,旧的@Indexes不得残留
+		assertFalse(merged.contains("@Indexes"));
+		assertFalse(merged.contains("OLD"));
+	}
+
+	@Test
+	public void mergeClassAnnotationsShouldNotTouchLegacyFileWithCodeBetweenJavadocAndClass() {
+		// 类声明前没有类javadoc时,旧逻辑会把package/import一并当注解区替换掉;现在必须放弃迁移并保留原文件
+		String oldContent = "/* header */\r\npackage a;\r\nimport x.Y;\r\n@SuppressWarnings(\"serial\")\r\n"
+				+ "public class A {\r\n}";
+		String newContent = "/* header */\r\npackage a;\r\nimport x.Y;\r\n" + ClassFileWriter.CLASS_ANNOTATIONS_BEGIN
+				+ "\r\n@Entity(tableName=\"t\")\r\n" + ClassFileWriter.CLASS_ANNOTATIONS_END
+				+ "\r\npublic class A {\r\n}";
+		ChangeModel result = writer.mergeClassAnnotations(newContent, oldContent, "A.java");
+		assertFalse(result.isModified());
+	}
+
+	@Test
 	public void mergeClassAnnotationsShouldSkipWhenTemplateHasNoRegion() {
 		// DTO/parent模板无类头标记区:直接跳过,不修改、不告警
 		String content = "package a;\r\npublic class A {\r\n}";
 		ChangeModel result = writer.mergeClassAnnotations(content, content, "A.java");
 		assertFalse(result.isModified());
+	}
+
+	@Test
+	public void legacyMigrationShouldIgnoreCommentTerminatorInsideAnnotationString() {
+		// 旧格式lombok实体(无类头标记)的表注释字符串含"*/"时,不能用lastIndexOf定位javadoc结尾,
+		// 否则会把字符串截断、迁移出非法Java;锚点按词法跳过字符串字面量,只认真正的块注释结束
+		String head = "package a;\r\n/**\r\n * 类说明\r\n */\r\n";
+		String tail = "public class A implements Serializable {\r\n}";
+		String oldContent = head + "@SqlToyEntity\r\n@Entity(tableName=\"t\",comment=\"note */ more\")\r\n" + tail;
+		String newContent = head + ClassFileWriter.CLASS_ANNOTATIONS_BEGIN
+				+ "\r\n@SqlToyEntity\r\n@Entity(tableName=\"t\",comment=\"note */ more\")\r\n"
+				+ ClassFileWriter.CLASS_ANNOTATIONS_END + "\r\n" + tail;
+		ChangeModel result = writer.mergeClassAnnotations(newContent, oldContent, "A.java");
+		assertTrue(result.isModified());
+		String merged = result.getResult();
+		assertTrue(merged.contains("类说明"));
+		assertTrue(merged.contains("@Entity(tableName=\"t\",comment=\"note */ more\")"), merged);
+		// 完整保留字符串并只输出一份@Entity(旧锚点错位会留下半截comment="note */)
+		assertEquals(1, merged.split("@Entity\\(", -1).length - 1, merged);
+	}
+
+	@Test
+	public void legacyMigrationShouldAnchorOnSingleLineJavadocWithEarlierBlockComment() {
+		// 类javadoc被压成单行且文件头另有版权块注释时,锚点仍须落在类javadoc(而非版权注释)的结束符上:
+		// 只认"行首独立结束符"会落到版权注释,迁移区间带上package被误判为含非注解代码,
+		// 老格式文件每次生成都告警且永远迁不动(旧lastIndexOf在这种形态下反而能迁移)
+		String head = "/*\r\n * Copyright 2026\r\n */\r\npackage a;\r\n/** 类说明 */\r\n";
+		String tail = "public class A implements Serializable {\r\n}";
+		String oldContent = head + "@Entity(tableName=\"t\",comment=\"old\")\r\n" + tail;
+		String newContent = head + ClassFileWriter.CLASS_ANNOTATIONS_BEGIN
+				+ "\r\n@Entity(tableName=\"t\",comment=\"new\")\r\n" + ClassFileWriter.CLASS_ANNOTATIONS_END
+				+ "\r\n" + tail;
+		ChangeModel result = writer.mergeClassAnnotations(newContent, oldContent, "A.java");
+		assertTrue(result.isModified());
+		String merged = result.getResult();
+		// 版权注释/package/单行类javadoc原样保留,其后的注解区刷新为新内容
+		assertTrue(merged.startsWith(head), merged);
+		assertTrue(merged.contains(ClassFileWriter.CLASS_ANNOTATIONS_BEGIN), merged);
+		assertTrue(merged.contains("comment=\"new\""), merged);
+		assertFalse(merged.contains("comment=\"old\""), merged);
+	}
+
+	@Test
+	public void legacyMigrationShouldSkipTerminatorTextInLineCommentAndEscapedString() {
+		// 行注释里的结束符文本、注解字符串里转义引号夹着的结束符文本都不是块注释结束,锚点不得落在其上
+		String head = "package a;\r\n/**\r\n * 类说明\r\n */\r\n// 不要写成 */ 否则注释会提前结束\r\n";
+		String tail = "public class A implements Serializable {\r\n}";
+		String annotation = "@Entity(tableName=\"t\",comment=\"say \\\"*/\\\" ok\")";
+		String oldContent = head + annotation + "\r\n" + tail;
+		String newContent = head + ClassFileWriter.CLASS_ANNOTATIONS_BEGIN + "\r\n" + annotation + "\r\n"
+				+ ClassFileWriter.CLASS_ANNOTATIONS_END + "\r\n" + tail;
+		ChangeModel result = writer.mergeClassAnnotations(newContent, oldContent, "A.java");
+		assertTrue(result.isModified());
+		String merged = result.getResult();
+		assertTrue(merged.contains("类说明"));
+		// 转义引号与结束符文本原样保留,且只输出一份@Entity
+		assertEquals(1, merged.split("@Entity\\(", -1).length - 1, merged);
+		assertTrue(merged.contains(annotation), merged);
 	}
 }

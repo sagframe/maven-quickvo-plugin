@@ -166,7 +166,7 @@ public class ColumnTypeMapping implements Serializable {
 
 	public void putNativeTypes(String[] nativeTypes) {
 		for (String nativeType : nativeTypes) {
-			this.nativeTypes.put(nativeType.trim().toLowerCase(), "1");
+			this.nativeTypes.put(nativeType.trim().toLowerCase(java.util.Locale.ROOT), "1");
 		}
 	}
 
